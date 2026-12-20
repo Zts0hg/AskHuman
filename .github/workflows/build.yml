@@ -34,7 +34,15 @@ jobs:
           test "$(git rev-parse 'HEAD^{tree}')" = "cbe17a118a3b5d6d452f2210a3fbe06ee20184f0"
           test "$(uname -m)" = arm64
           xcrun --sdk macosx --show-sdk-version
-          node scripts/machine-health.mjs || { status=$?; test "$status" -eq 1; }
+          for attempt in 1 2 3 4 5 6; do
+            health=0
+            node scripts/machine-health.mjs || health=$?
+            case "$health" in
+              0|1) break ;;
+              2) test "$attempt" -lt 6 || exit 2; sleep 30 ;;
+              *) exit "$health" ;;
+            esac
+          done
           git lfs fsck
       - name: Install with the repository Dev target
         run: |
