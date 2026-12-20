@@ -1,6 +1,10 @@
-//! Read-only observation of an existing Codex CLI shared app-server.
-//! Queueing is deliberately unavailable: 0.163 cannot bind an idle submission atomically to
-//! the failed result, and its ordinary turn/start can steer a different, newly active turn.
+//! Observation and explicit, numbered Feishu input for a shared Codex CLI server.
+//! Failure monitoring remains read-only. Only the idle client may submit a user input.
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod idle;
+#[cfg(target_os = "macos")]
+pub(crate) use idle::{available_idle, submit_idle, SubmitOutcome};
 
 use std::path::Path;
 #[cfg(unix)]
@@ -30,14 +34,37 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const RPC_URL: &str = "ws://localhost/rpc";
 
 #[cfg(unix)]
-struct Proxy {
+struct Proxy(Connection);
+
+#[cfg(unix)]
+impl Proxy {
+    async fn connect(home: &Path) -> Result<Self, String> {
+        Connection::connect(home, "askhuman_observer")
+            .await
+            .map(Self)
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        if !matches!(method, "initialize" | "thread/read" | "thread/turns/list") {
+            return Err("Codex observer only permits read-only requests".into());
+        }
+        let response = self.0.exchange(method, params).await?;
+        response
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "Codex observer request was rejected".into())
+    }
+}
+
+#[cfg(unix)]
+struct Connection {
     stream: WebSocketStream<UnixStream>,
     next_id: u64,
 }
 
 #[cfg(unix)]
-impl Proxy {
-    async fn connect(home: &Path) -> Result<Self, String> {
+impl Connection {
+    async fn connect(home: &Path, client: &str) -> Result<Self, String> {
         let socket = home.join("app-server-control/app-server-control.sock");
         if !socket.exists() {
             return Err("Codex CLI shared server is unavailable".into());
@@ -54,31 +81,31 @@ impl Proxy {
                 .map_err(|e| e.to_string())
         })
         .await
-        .map_err(|_| "Codex observer connection timed out".to_string())??;
+        .map_err(|_| "Codex connection timed out".to_string())??;
 
-        let mut proxy = Self { stream, next_id: 0 };
-        proxy
-            .request(
+        let mut connection = Self { stream, next_id: 0 };
+        let response = connection
+            .exchange(
                 "initialize",
-                json!({"clientInfo":{"name":"askhuman_observer","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
+                json!({"clientInfo":{"name":client,"version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}}),
             )
             .await?;
+        if !response["result"].is_object() || response.get("error").is_some() {
+            return Err("Codex initialization was rejected".into());
+        }
         tokio::time::timeout(
             REQUEST_TIMEOUT,
-            proxy
+            connection
                 .stream
                 .send(Message::Text("{\"method\":\"initialized\"}".into())),
         )
         .await
-        .map_err(|_| "Codex observer timed out".to_string())?
+        .map_err(|_| "Codex connection timed out".to_string())?
         .map_err(|e| e.to_string())?;
-        Ok(proxy)
+        Ok(connection)
     }
 
-    async fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
-        if !matches!(method, "initialize" | "thread/read" | "thread/turns/list") {
-            return Err("Codex observer only permits read-only requests".into());
-        }
+    async fn exchange(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.next_id += 1;
         let id = self.next_id;
         let payload = serde_json::to_string(&json!({"id":id,"method":method,"params":params}))
@@ -92,9 +119,9 @@ impl Proxy {
                 let message = match self.stream.next().await {
                     Some(Ok(message)) => message,
                     Some(Err(error)) => {
-                        return Err(format!("Codex observer stream error: {error}"))
+                        return Err(format!("Codex connection stream error: {error}"))
                     }
-                    None => return Err("Codex observer connection closed".into()),
+                    None => return Err("Codex connection closed".into()),
                 };
                 let response: Value = match message {
                     Message::Text(text) => {
@@ -111,20 +138,20 @@ impl Proxy {
                         continue;
                     }
                     Message::Pong(_) => continue,
-                    Message::Close(_) => return Err("Codex observer connection closed".into()),
+                    Message::Close(_) => return Err("Codex connection closed".into()),
                     Message::Frame(_) => continue,
                 };
-                if response["id"] != id {
+                if response["id"] != id || response.get("method").is_some() {
                     continue;
                 }
-                return response
-                    .get("result")
-                    .cloned()
-                    .ok_or_else(|| "Codex observer request was rejected".into());
+                if response.get("result").is_some() == response.get("error").is_some() {
+                    return Err("Invalid Codex response envelope".into());
+                }
+                return Ok(response);
             }
         })
         .await
-        .map_err(|_| "Codex observer timed out".to_string())?
+        .map_err(|_| "Codex connection timed out".to_string())?
     }
 }
 

@@ -1,0 +1,428 @@
+//! A numbered Feishu command can reach the local CLI, but no generic composer can.
+use super::*;
+use crate::agents::codex_cli::{self, SubmitOutcome};
+use crate::development::session;
+use serde_json::Value;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+fn select_home(prepared: Option<PathBuf>, required: bool) -> Option<PathBuf> {
+    prepared.or_else(|| (!required).then(crate::paths::codex_dir))
+}
+
+fn home_for(sid: &str) -> Option<PathBuf> {
+    let profile = session::for_native(AgentKind::Codex, sid);
+    select_home(
+        profile
+            .filter(|profile| profile.prepared)
+            .map(|p| p.directory),
+        session::requires_test_profile(),
+    )
+}
+
+fn is_cli(record: &Value) -> bool {
+    record["kind"] == "codex" && !crate::codex_desktop::is_desktop_session(record)
+}
+
+fn eligible(record: &Value) -> bool {
+    is_cli(record)
+        && matches!(record["state"].as_str(), Some("idle" | "ended"))
+        && record["waitingRequestId"]
+            .as_str()
+            .is_none_or(str::is_empty)
+}
+
+fn target(state: &ServerState, seq: u64) -> Option<Value> {
+    crate::autochannel::find_by_seq(&state.agents.snapshot(), seq)
+        .cloned()
+        .or_else(|| {
+            state
+                .agents
+                .retired_codex_cli()
+                .into_iter()
+                .find(|r| r["seq"] == seq)
+        })
+}
+
+/// Restore only verified entries to this view. Never modify the registry or put
+/// the extra entries into another channel's automatic message selection.
+fn project(mut snapshot: Value, retired: Vec<Value>, available: &HashSet<String>) -> Value {
+    let Some(records) = snapshot.as_array_mut() else {
+        return snapshot;
+    };
+    for mut candidate in retired {
+        let Some(sid) = candidate["sessionId"].as_str() else {
+            continue;
+        };
+        if !available.contains(sid) {
+            continue;
+        }
+        if let Some(current) = records
+            .iter_mut()
+            .find(|r| r["kind"] == "codex" && r["sessionId"] == sid)
+        {
+            if current["state"] == "ended"
+                && eligible(current)
+                && current["seq"] == candidate["seq"]
+            {
+                current["state"] = "idle".into();
+            }
+        } else {
+            candidate["state"] = "idle".into();
+            records.push(candidate);
+        }
+    }
+    snapshot
+}
+
+pub(super) async fn status(state: &ServerState) -> Value {
+    let retired = state.agents.retired_codex_cli();
+    let mut profiles: HashMap<PathBuf, Vec<String>> = HashMap::new();
+    for r in &retired {
+        let Some(sid) = r["sessionId"].as_str() else {
+            continue;
+        };
+        if let Some(home) = home_for(sid) {
+            profiles.entry(home).or_default().push(sid.to_owned());
+        }
+    }
+    let mut available = HashSet::new();
+    for (home, ids) in profiles {
+        available.extend(codex_cli::available_idle(&home, &ids).await);
+    }
+    project(state.agents.snapshot(), retired, &available)
+}
+
+// An event can be redelivered to another listener after a reconnect or a state
+// transition. Reserve the original identity before any operation on the CLI or
+// the interjection store. The private marker contains no text or raw identifier.
+fn claim(root: &Path, app: &str, sender: &str, id: &str) -> std::io::Result<bool> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if id.trim().is_empty() {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    let scope = format!("feishu:{app}:{sender}");
+    let key = super::super::agent_control::operation_id(&scope, id);
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(root)?;
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .mode(0o600)
+        .create_new(true)
+        .open(root.join(key))
+    {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+fn authorized(event: &Value, config: &AppConfig) -> bool {
+    let bot = &config.channels.feishu;
+    bot.enabled
+        && !bot.app_id.trim().is_empty()
+        && !bot.open_id.trim().is_empty()
+        && event["message"]["chat_type"] == "p2p"
+        && event["message"]["message_type"] == "text"
+        && event["sender"]["sender_id"]["open_id"] == bot.open_id.trim()
+}
+
+pub(super) enum Handled {
+    Other,
+    Silent,
+    Reply(String),
+}
+
+pub(super) async fn dispatch(
+    state: &Arc<ServerState>,
+    config: &AppConfig,
+    event: &Value,
+    seq: u64,
+    body: &str,
+    lang: Lang,
+    claims: &Path,
+) -> Handled {
+    if !authorized(event, config) {
+        return Handled::Silent;
+    }
+    let Some(record) = target(state, seq) else {
+        let reason = crate::i18n::tr(lang, "autoChannel.statusDetailNotFound")
+            .replace("{id}", &seq.to_string())
+            .replace("{p}", "/");
+        return Handled::Reply(match lang {
+            Lang::Zh => format!("消息未发送。{reason}"),
+            Lang::En => format!("Message not sent. {reason}"),
+        });
+    };
+    if !is_cli(&record) {
+        return Handled::Other;
+    }
+    let Some(sid) = record["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+        return Handled::Reply(receipt(SubmitOutcome::Rejected, lang));
+    };
+    let bot = &config.channels.feishu;
+    let id = event["message"]["message_id"].as_str().unwrap_or_default();
+    match claim(claims, bot.app_id.trim(), bot.open_id.trim(), id) {
+        Ok(true) => {}
+        Ok(false) => return Handled::Silent,
+        Err(_) => {
+            return Handled::Reply(match lang {
+                Lang::Zh => "消息未发送，无法确认飞书消息编号是否已处理。".into(),
+                Lang::En => "Message not sent. Could not verify the Feishu message ID.".into(),
+            })
+        }
+    }
+
+    let working =
+        || Handled::Reply(deliver_msg(state, "feishu", sid, body, lang).unwrap_or_else(|s| s));
+    if record["state"] == "working" {
+        return working();
+    }
+    let Some(home) = home_for(sid) else {
+        return Handled::Reply(receipt(SubmitOutcome::Unavailable, lang));
+    };
+    let can_start = || {
+        !state.registry.waiting_for_session(sid)
+            && !state.agent_controls.pending(AgentKind::Codex, sid)
+            && target(state, seq).is_some_and(|r| r["sessionId"] == sid && eligible(&r))
+            && home_for(sid).as_ref() == Some(&home)
+            && {
+                let current = state.config_snapshot();
+                current.channels.feishu.app_id == bot.app_id && authorized(event, &current)
+            }
+    };
+    if !can_start() {
+        return Handled::Reply(receipt(SubmitOutcome::Rejected, lang));
+    }
+    let result = codex_cli::submit_idle(&home, sid, body, can_start).await;
+    if matches!(result, SubmitOutcome::Working | SubmitOutcome::Rejected)
+        && target(state, seq)
+            .is_some_and(|r| is_cli(&r) && r["sessionId"] == sid && r["state"] == "working")
+    {
+        return working();
+    }
+    Handled::Reply(receipt(result, lang))
+}
+
+fn receipt(outcome: SubmitOutcome, lang: Lang) -> String {
+    let (zh, en) = match outcome {
+        SubmitOutcome::Started => ("消息已在原 Codex CLI 会话中开启新一轮对话。", "Your message started a new turn in the original Codex CLI conversation."),
+        SubmitOutcome::Interjected => ("原会话已有新一轮对话，消息已作为插话送达。", "Your message was delivered as an interjection to the turn already in progress."),
+        SubmitOutcome::Unknown => ("无法确认消息是否已送达。再次发送前，请先查看原 Codex CLI 会话。", "Delivery could not be confirmed. Check the original Codex CLI conversation before sending again."),
+        SubmitOutcome::Unavailable => ("消息未发送，无法连接原 Codex CLI 服务或查询会话。", "Message not sent. The original Codex CLI service could not be reached or queried."),
+        SubmitOutcome::Unloaded => ("消息未发送，原 Codex CLI 会话未加载或不可用。", "Message not sent. The original Codex CLI conversation is unloaded or unavailable."),
+        SubmitOutcome::Working | SubmitOutcome::Rejected => ("消息未发送，原 Codex CLI 会话当前无法开启新一轮对话。", "Message not sent. The original Codex CLI conversation cannot start a turn right now."),
+    };
+    match lang {
+        Lang::Zh => zh,
+        Lang::En => en,
+    }
+    .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agents::interject::{PollOutcome, WaitOutcome};
+    use crate::autochannel::{classify, find_by_seq, Command, Parsed};
+    use crate::daemon::runtime::test_state;
+    use serde_json::json;
+
+    #[test]
+    fn expired_cli_is_visible_only_in_the_verified_feishu_view() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        for sid in ["open", "unloaded"] {
+            state.agents.apply_event(
+                AgentKind::Codex,
+                LifecycleEvent::TurnEnd,
+                sid,
+                None,
+                None,
+                now_secs() - 7200,
+            );
+        }
+        assert!(state.agents.ttl_sweep());
+        let retired = state.agents.retired_codex_cli();
+        let records = state.agents.snapshot();
+        let current = project(
+            records.clone(),
+            retired,
+            &HashSet::from(["open".to_owned()]),
+        );
+        let options = crate::select::agent_options(&current, &HashSet::new(), now_secs(), Lang::En);
+        assert_eq!(options.len(), 1);
+        assert_eq!(options[0].seq, Some(1));
+        assert_eq!(options[0].id, "open");
+        assert!(crate::autochannel::status_text(&current, Lang::En).contains("[1]"));
+        assert_eq!(find_by_seq(&records, 1).unwrap()["state"], "ended");
+        assert_eq!(target(&state, 1).unwrap()["sessionId"], "open");
+        assert!(target(&state, 3).is_none());
+        assert_eq!(state.agents.working_count(), 0);
+    }
+
+    #[test]
+    fn an_active_record_wins_over_a_stale_availability_check() {
+        let active = json!([{"kind":"codex","sessionId":"a","seq":1,"state":"working"}]);
+        let retired = vec![json!({"kind":"codex","sessionId":"a","seq":1,"state":"ended"})];
+        assert_eq!(
+            project(active.clone(), retired, &HashSet::from(["a".to_owned()])),
+            active
+        );
+    }
+
+    #[test]
+    fn no_profile_fallback_for_a_dev_session() {
+        assert_eq!(select_home(None, true), None);
+        assert_eq!(
+            select_home(Some("isolated".into()), true),
+            Some("isolated".into())
+        );
+        assert_eq!(select_home(None, false), Some(crate::paths::codex_dir()));
+    }
+
+    #[test]
+    fn duplicate_events_have_one_winner_even_before_the_first_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            let contenders: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| claim(dir.path(), "app", "sender", "event").unwrap()))
+                .collect();
+            assert_eq!(
+                contenders
+                    .into_iter()
+                    .map(|t| t.join().unwrap())
+                    .filter(|won| *won)
+                    .count(),
+                1
+            );
+        });
+        assert!(!claim(dir.path(), "app", "sender", "event").unwrap());
+        assert!(claim(dir.path(), "app", "sender", "other").unwrap());
+        assert!(claim(dir.path(), "another-app", "sender", "event").unwrap());
+        assert!(claim(dir.path(), "app", "sender", "").is_err());
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(claim(&file, "app", "sender", "id").is_err());
+    }
+
+    fn event(id: &str) -> Value {
+        json!({"message":{"chat_type":"p2p","message_id":id,"message_type":"text",
+            "content":r#"{"text":"/msg 1 hello"}"#},"sender":{"sender_id":{"open_id":"sender"}}})
+    }
+
+    fn configured(state: &ServerState) -> AppConfig {
+        let mut config = state.config.lock().unwrap();
+        let bot = &mut config.channels.feishu;
+        bot.enabled = true;
+        bot.base_url = "http://127.0.0.1:1".into();
+        bot.app_id = "example".into();
+        bot.open_id = "sender".into();
+        bot.app_secret = "example".into();
+        config.clone()
+    }
+
+    #[test]
+    fn only_numbered_direct_text_with_a_body_reaches_the_new_route() {
+        for text in ["/msg 1 one\ntwo", "!msg 1 one\ntwo", "/插话 1 one\ntwo"] {
+            assert!(
+                matches!(classify(text), Parsed::Command(Command::Msg(Some(1), Some(body))) if body == "one\ntwo")
+            );
+        }
+        for text in ["/msg", "/msg 1", "/msg hello", "/msg-clear 1"] {
+            assert!(!matches!(
+                classify(text),
+                Parsed::Command(Command::Msg(Some(_), Some(_)))
+            ));
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        assert!(authorized(&event("id"), &config));
+        for (pointer, value) in [
+            ("/message/chat_type", "group"),
+            ("/message/message_type", "image"),
+            ("/sender/sender_id/open_id", "another"),
+        ] {
+            let mut invalid = event("id");
+            *invalid.pointer_mut(pointer).unwrap() = json!(value);
+            assert!(!authorized(&invalid, &config));
+        }
+        assert!(!is_cli(&json!({"kind":"codex","terminal":"codex-app"})));
+        assert!(!is_cli(&json!({"kind":"claude"})));
+        assert!(!eligible(
+            &json!({"kind":"codex","waitingRequestId":"approval"})
+        ));
+    }
+
+    #[tokio::test]
+    async fn working_messages_keep_receipt_order_and_replays_do_not_enqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "test-cli";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let claims = dir.path().join("claims");
+        let send = |id: &'static str| {
+            let ev = event(id);
+            let (state, config, claims) = (&state, &config, &claims);
+            async move { dispatch(state, config, &ev, 1, "hello", Lang::En, claims).await }
+        };
+        assert!(claim(&claims, "example", "sender", "idle-id").unwrap());
+        assert!(matches!(send("idle-id").await, Handled::Silent));
+        assert!(matches!(send("").await, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 0);
+        for (id, count) in [("first", "1"), ("second", "2")] {
+            let Handled::Reply(receipt) = send(id).await else {
+                panic!("missing queued receipt")
+            };
+            assert_eq!(
+                receipt,
+                crate::i18n::tr(Lang::En, "autoChannel.msgQueued").replace("{n}", count)
+            );
+            assert!(matches!(send(id).await, Handled::Silent));
+        }
+        assert_eq!(state.interject.pending_count(sid), 2);
+        let PollOutcome::Message {
+            receipt_channels, ..
+        } = state.interject.poll(sid)
+        else {
+            panic!("missing delivery")
+        };
+        assert_eq!(receipt_channels, ["feishu"]);
+        assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+        state.config.lock().unwrap().channels.feishu.enabled = false;
+        spawn_read_receipts(&state, sid, receipt_channels);
+        assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
+
+        state.interject.composer_opened(sid);
+        let PollOutcome::Hold(rx) = state.interject.poll(sid) else {
+            panic!("no hook waiting")
+        };
+        let Handled::Reply(receipt) = send("immediate").await else {
+            panic!("missing immediate receipt")
+        };
+        assert_eq!(
+            receipt,
+            crate::i18n::tr(Lang::En, "autoChannel.msgDeliveredNow")
+        );
+        assert!(matches!(rx.await.unwrap(), WaitOutcome::Message(_)));
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn receipts_require_proof_and_distinguish_uncertainty() {
+        use SubmitOutcome::*;
+        for result in [Unavailable, Unloaded, Working, Rejected] {
+            assert!(receipt(result, Lang::En).contains("not sent"));
+        }
+        assert!(receipt(Unknown, Lang::En).contains("before sending again"));
+        assert!(receipt(Interjected, Lang::En).contains("interjection"));
+        assert!(receipt(Started, Lang::En).contains("new turn"));
+    }
+}

@@ -5,6 +5,18 @@ use super::task_launch::{
 };
 use super::*;
 
+#[cfg(target_os = "macos")]
+mod feishu_cli;
+
+pub(super) async fn status_snapshot(state: &ServerState, channel: &str) -> serde_json::Value {
+    #[cfg(target_os = "macos")]
+    if channel == "feishu" {
+        return feishu_cli::status(state).await;
+    }
+    let _ = channel;
+    state.agents.snapshot()
+}
+
 // ===== IM 入站消费（命令 /here、/status…）/ 活跃槽 / 补推在途 =====
 
 /// 确保各已启用 IM 的入站消费任务在线，使守护进程**在世期间**能收到任何入站消息（命令 / 引导 / 作答确认）。
@@ -118,7 +130,7 @@ pub(super) fn spawn_listener(
                             {
                                 continue;
                             }
-                            handle_inbound(&state, channel_id, inb.text.as_deref()).await;
+                            handle_inbound(&state, channel_id, inb.text.as_deref(), &ev).await;
                         }
                     }
                     None => break,
@@ -393,12 +405,27 @@ pub(super) async fn handle_msg_cmd(
     content: Option<String>,
     config: &AppConfig,
     lang: Lang,
+    _event: &serde_json::Value,
 ) {
     // `/msg` 插话＝在该渠道主动参与 → 设为活跃槽（用户决策）。
     activate_channel_on_action(state, channel_id, config, lang).await;
     match (sel, content) {
         // An explicit target uses its currently available delivery channel.
-        (Some(_), Some(content)) => {
+        (Some(_seq), Some(content)) => {
+            #[cfg(target_os = "macos")]
+            if channel_id == "feishu" {
+                let claims = crate::paths::state_dir().join("feishu-cli-messages");
+                match feishu_cli::dispatch(state, config, _event, _seq, &content, lang, &claims)
+                    .await
+                {
+                    feishu_cli::Handled::Reply(text) => {
+                        let _ = reply_channel_text(channel_id, config, &text).await;
+                        return;
+                    }
+                    feishu_cli::Handled::Silent => return,
+                    feishu_cli::Handled::Other => {}
+                }
+            }
             let Some(sid) = resolve_msg_target(state, channel_id, sel, true, config, lang).await
             else {
                 return;
@@ -1726,7 +1753,12 @@ pub(super) fn task_source_target(config: &AppConfig, channel_id: &str) -> String
 /// - 普通文本：该渠道**有活动在途提问**时退避（交渠道会话确认/引导，避免重复回复）；
 ///   否则开关开按现状切槽（切换则回激活回执），未切换/未开则回引导（liveness）。
 /// - 非文本消息（`text=None`）：无活动在途提问时回引导（有则交会话确认附件）。
-pub(super) async fn handle_inbound(state: &Arc<ServerState>, channel_id: &str, text: Option<&str>) {
+pub(super) async fn handle_inbound(
+    state: &Arc<ServerState>,
+    channel_id: &str,
+    text: Option<&str>,
+    event: &serde_json::Value,
+) {
     use crate::autochannel::{classify, help_view, Command, Parsed};
     let lang = Lang::current();
     let config = state.config_snapshot();
@@ -1791,7 +1823,7 @@ pub(super) async fn handle_inbound(state: &Arc<ServerState>, channel_id: &str, t
             } else {
                 (false, 0)
             };
-            let snapshot = state.agents.snapshot();
+            let snapshot = status_snapshot(state, channel_id).await;
             match sel {
                 // /status <编号>：单个 agent 的当前活动详情（直达，不弹卡）。
                 Some(id) => {
@@ -1932,7 +1964,7 @@ pub(super) async fn handle_inbound(state: &Arc<ServerState>, channel_id: &str, t
         }
         // /msg、/msg-clear：插话（spec agent-interject D9；与 /status 同门控，始终响应）。
         Parsed::Command(Command::Msg(sel, content)) => {
-            handle_msg_cmd(state, channel_id, sel, content, &config, lang).await;
+            handle_msg_cmd(state, channel_id, sel, content, &config, lang, event).await;
         }
         Parsed::Command(Command::MsgClear(sel)) => {
             handle_msg_clear_cmd(state, channel_id, sel, &config, lang).await;
@@ -3118,7 +3150,7 @@ mod help_transport_tests {
             );
             stream.write_all(response.as_bytes()).await.unwrap();
         });
-        handle_inbound(&state, "telegram", Some("hello")).await;
+        handle_inbound(&state, "telegram", Some("hello"), &serde_json::Value::Null).await;
         let reply: serde_json::Value = serde_json::from_str(&rx.try_recv().unwrap()).unwrap();
         assert!(reply["text"].as_str().unwrap().contains("/status"));
     }

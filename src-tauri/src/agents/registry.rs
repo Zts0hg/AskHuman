@@ -157,6 +157,34 @@ struct Persisted {
     ended: Vec<AgentRecord>,
 }
 
+/// Display fields for a numbered CLI candidate. Only the local Codex server can establish
+/// whether its thread is still loaded and available for a Feishu command.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+struct RetiredCodexCli {
+    seq: u64,
+    title: Option<String>,
+    cwd: Option<String>,
+    forked_from_session_id: Option<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl RetiredCodexCli {
+    fn candidate(record: &AgentRecord) -> Option<Self> {
+        (record.kind == AgentKind::Codex
+            && record.state == AgentState::Ended
+            && record.terminal.as_deref() != Some("codex-app")
+            && record.seq != 0
+            && !record.session_id.is_empty())
+        .then(|| Self {
+            seq: record.seq,
+            title: record.title.clone(),
+            cwd: record.cwd.clone(),
+            forked_from_session_id: record.forked_from_session_id.clone(),
+        })
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     /// 活动记录（工作中 / 空闲），按 session_id 索引（保持插入顺序用 Vec 即可，量小）。
@@ -168,11 +196,22 @@ struct Inner {
     /// When each session's native name was last read. Transient (never persisted): after a daemon
     /// restart every record is read again by its first snapshot.
     title_checks: HashMap<(AgentKind, String), Instant>,
+    /// Only entries evicted from ordinary history in this daemon run. No transcripts or results.
+    #[cfg(target_os = "macos")]
+    evicted_codex_cli: HashMap<String, RetiredCodexCli>,
 }
 
 impl Inner {
     /// 分配一个稳定编号（从 1 起、单调、不复用）。
-    fn alloc_seq(&mut self) -> u64 {
+    fn alloc_seq(&mut self, kind: AgentKind, session_id: &str) -> u64 {
+        #[cfg(target_os = "macos")]
+        if kind == AgentKind::Codex {
+            if let Some(previous) = self.evicted_codex_cli.remove(session_id) {
+                return previous.seq;
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (kind, session_id);
         if self.next_seq < 1 {
             self.next_seq = 1;
         }
@@ -439,7 +478,7 @@ impl AgentRegistry {
                     stop_active(&mut rec, now);
                     rec.state = AgentState::Ended;
                     rec.ended_at = Some(now);
-                    push_ended(&mut inner.ended, rec);
+                    push_ended(&mut inner, rec);
                     continue;
                 }
             }
@@ -453,7 +492,7 @@ impl AgentRegistry {
         for mut rec in parsed.ended {
             let end = rec.ended_at.unwrap_or(rec.last_activity).min(now);
             stop_active(&mut rec, end);
-            push_ended(&mut inner.ended, rec);
+            push_ended(&mut inner, rec);
         }
         // 「已结束孪生」并账治愈（spec agent-lifecycle-tracking 2026-07-25）。
         let mut ended = std::mem::take(&mut inner.ended);
@@ -770,7 +809,7 @@ impl AgentRegistry {
                 clear_turn_display(&mut r);
                 r.state = AgentState::Ended;
                 r.ended_at = Some(now);
-                push_ended(&mut inner.ended, r);
+                push_ended(&mut inner, r);
                 changed = true;
             }
         }
@@ -824,7 +863,7 @@ impl AgentRegistry {
                         session_id.chars().take(8).collect::<String>(),
                         pid
                     ));
-                    let seq = inner.alloc_seq();
+                    let seq = inner.alloc_seq(kind, session_id);
                     let explicit_entry =
                         crate::development::session::native_binding_allowed(kind, session_id)
                             .then(|| super::session_titles::get_entry(kind, session_id))
@@ -1010,7 +1049,7 @@ impl AgentRegistry {
                 r.current_tool = None; // 会话结束清除
                 r.turn_steps = 0;
                 r.turn_started_at = None;
-                push_ended(&mut inner.ended, r);
+                push_ended(&mut inner, r);
                 changed = true;
             }
         }
@@ -1036,6 +1075,10 @@ impl AgentRegistry {
     /// Returns whether a record existed.
     pub fn forget_session(&self, kind: AgentKind, session_id: &str) -> bool {
         let mut inner = self.inner.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        if kind == AgentKind::Codex {
+            inner.evicted_codex_cli.remove(session_id);
+        }
         let before = inner.active.len() + inner.ended.len();
         inner
             .active
@@ -1065,7 +1108,7 @@ impl AgentRegistry {
             record.failure_retention =
                 retention_for(record, pending, now_secs().saturating_mul(1000));
         }
-        trim_ended(ended, now_secs().saturating_mul(1000));
+        trim_ended(&mut inner, now_secs().saturating_mul(1000));
     }
 
     /// A card's lease protects its result from history eviction, never from session TTL.
@@ -1100,7 +1143,7 @@ impl AgentRegistry {
                 record.failure_retention = None;
             }
         }
-        trim_ended(ended, now_secs().saturating_mul(1000));
+        trim_ended(&mut inner, now_secs().saturating_mul(1000));
     }
 
     /// Refresh activity without creating a new tracked session.
@@ -1258,7 +1301,7 @@ impl AgentRegistry {
             }
             revived || !was_working || timing_changed || result_cleared
         } else {
-            let seq = inner.alloc_seq();
+            let seq = inner.alloc_seq(kind, session_id);
             let explicit_entry =
                 crate::development::session::native_binding_allowed(kind, session_id)
                     .then(|| super::session_titles::get_entry(kind, session_id))
@@ -1323,7 +1366,7 @@ impl AgentRegistry {
             clear_turn_display(&mut r);
             r.state = AgentState::Ended;
             r.ended_at = Some(now);
-            push_ended(&mut inner.ended, r);
+            push_ended(&mut inner, r);
         }
         changed
     }
@@ -1333,7 +1376,7 @@ impl AgentRegistry {
         let now = now_secs();
         let mut inner = self.inner.lock().unwrap();
         let before = inner.ended.len();
-        trim_ended(&mut inner.ended, now.saturating_mul(1000));
+        trim_ended(&mut inner, now.saturating_mul(1000));
         let expired: Vec<AgentRecord> = drain_where(&mut inner.active, |r| {
             r.pid.is_none() && now.saturating_sub(r.last_activity) > TTL_SECS
         });
@@ -1349,7 +1392,7 @@ impl AgentRegistry {
             clear_turn_display(&mut r);
             r.state = AgentState::Ended;
             r.ended_at = Some(now);
-            push_ended(&mut inner.ended, r);
+            push_ended(&mut inner, r);
         }
         changed
     }
@@ -2218,6 +2261,43 @@ impl AgentRegistry {
         }))
     }
 
+    /// Feishu alone may recheck these retired numbers. A revival removes the corresponding
+    /// record from either ended history or the eviction map under the same registry lock.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retired_codex_cli(&self) -> Vec<Value> {
+        let inner = self.inner.lock().unwrap();
+        let mut candidates = inner.evicted_codex_cli.clone();
+        for record in &inner.ended {
+            if let Some(candidate) = RetiredCodexCli::candidate(record) {
+                candidates.insert(record.session_id.clone(), candidate);
+            }
+        }
+        for record in &inner.active {
+            candidates.remove(&record.session_id);
+        }
+        drop(inner);
+
+        let mut rows: Vec<_> = candidates
+            .into_iter()
+            .filter(|(sid, _)| {
+                crate::development::session::native_binding_allowed(AgentKind::Codex, sid)
+            })
+            .map(|(sid, record)| {
+                serde_json::json!({
+                    "seq": record.seq,
+                    "sessionId": sid,
+                    "kind": AgentKind::Codex,
+                    "state": AgentState::Ended,
+                    "title": record.title,
+                    "cwd": record.cwd,
+                    "forkedFromSessionId": record.forked_from_session_id,
+                })
+            })
+            .collect();
+        rows.sort_unstable_by_key(|row| row["seq"].as_u64());
+        rows
+    }
+
     pub fn snapshot(&self) -> Value {
         // 标题按 TTL 重读原生名：改名、或 agent 稍后才生成的名字都会在下一次快照里出现；
         // ended 记录的会话文件依然在盘上，同样处理。
@@ -2353,7 +2433,8 @@ fn failure_retained(rec: &AgentRecord, now_ms: u64) -> bool {
     })
 }
 
-fn trim_ended(ended: &mut VecDeque<AgentRecord>, now_ms: u64) {
+fn trim_ended(inner: &mut Inner, now_ms: u64) {
+    let ended = &mut inner.ended;
     let mut ordinary = 0;
     let mut retained = 0;
     let keep: Vec<bool> = ended
@@ -2370,15 +2451,25 @@ fn trim_ended(ended: &mut VecDeque<AgentRecord>, now_ms: u64) {
         })
         .collect();
     let mut index = keep.len();
-    ended.retain(|_| {
+    ended.retain(|_record| {
         index -= 1;
+        // Loading trims old history before assigning fresh daemon-local numbers. Never
+        // import the previous daemon's sequence space into this run.
+        #[cfg(target_os = "macos")]
+        if !keep[index] && inner.next_seq != 0 {
+            if let Some(candidate) = RetiredCodexCli::candidate(_record) {
+                inner
+                    .evicted_codex_cli
+                    .insert(_record.session_id.clone(), candidate);
+            }
+        }
         keep[index]
     });
 }
 
-fn push_ended(ended: &mut VecDeque<AgentRecord>, rec: AgentRecord) {
-    ended.push_back(rec);
-    trim_ended(ended, now_secs().saturating_mul(1000));
+fn push_ended(inner: &mut Inner, rec: AgentRecord) {
+    inner.ended.push_back(rec);
+    trim_ended(inner, now_secs().saturating_mul(1000));
 }
 
 /// 从 Vec 中取出满足谓词的元素（保留其余），返回被取出的。
@@ -3675,6 +3766,135 @@ mod tests {
         assert!(!ended.iter().any(|x| x["sessionId"] == "s0"));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_cli_number_survives_history_turnover_without_keeping_the_record_alive() {
+        let r = reg();
+        let sid = "idle-cli";
+        let old = now_secs().saturating_sub(TTL_SECS + 1);
+        r.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnEnd,
+            sid,
+            None,
+            Some("/example/project".into()),
+            old,
+        );
+        r.inner.lock().unwrap().active[0].title = Some("Example".into());
+        assert!(r.retired_codex_cli().is_empty());
+        assert!(r.ttl_sweep());
+        let candidates = r.retired_codex_cli();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["kind"], "codex");
+        assert_eq!(candidates[0]["sessionId"], sid);
+        assert_eq!(candidates[0]["seq"], 1);
+        assert_eq!(candidates[0]["state"], "ended");
+        assert_eq!(candidates[0]["title"], "Example");
+        assert_eq!(candidates[0]["cwd"], "/example/project");
+        assert!(r.knows_session(AgentKind::Codex, sid));
+        assert_eq!(r.idle_count(), 0);
+        for i in 0..MAX_ENDED {
+            r.apply_event(
+                AgentKind::Claude,
+                LifecycleEvent::SessionEnd,
+                &format!("other-{i}"),
+                None,
+                None,
+                0,
+            );
+        }
+        assert!(!r.knows_session(AgentKind::Codex, sid));
+        assert_eq!(r.retired_codex_cli(), candidates);
+        assert_eq!(r.working_count(), 0);
+        assert_eq!(r.idle_count(), 0);
+        r.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnStart,
+            sid,
+            None,
+            None,
+            0,
+        );
+        assert!(r.retired_codex_cli().is_empty());
+        assert_eq!(r.inner.lock().unwrap().active[0].seq, 1);
+        assert_eq!(r.working_count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn closed_cli_candidates_exclude_desktop_other_agents_and_forgotten_sessions() {
+        let r = reg();
+        let codex = AgentKind::Codex;
+        r.apply_event(
+            codex,
+            LifecycleEvent::SessionStart,
+            "desktop",
+            None,
+            None,
+            1,
+        );
+        r.set_terminal_for_test("desktop", "codex-app");
+        r.apply_event(
+            AgentKind::Claude,
+            LifecycleEvent::TurnEnd,
+            "other",
+            None,
+            None,
+            1,
+        );
+        assert!(r.ttl_sweep());
+        assert!(r.retired_codex_cli().is_empty());
+        for i in 0..MAX_ENDED + 2 {
+            r.apply_event(
+                codex,
+                LifecycleEvent::SessionEnd,
+                &format!("cli-{i}"),
+                None,
+                None,
+                0,
+            );
+        }
+        assert_eq!(r.retired_codex_cli().len(), MAX_ENDED + 2);
+        assert!(!r.knows_session(codex, "desktop"));
+        assert!(!r.knows_session(AgentKind::Claude, "other"));
+        r.forget_session(codex, "cli-0");
+        assert!(r.upsert_working(codex, "cli-1", None, None));
+        assert_eq!(r.inner.lock().unwrap().active[0].seq, 4);
+        assert_eq!(r.retired_codex_cli().len(), MAX_ENDED);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn trimming_during_restore_cannot_alias_a_new_cli_number() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("agents.json");
+        let ended = (0..=MAX_ENDED)
+            .map(|i| AgentRecord {
+                kind: AgentKind::Codex,
+                state: AgentState::Ended,
+                seq: i as u64 + 1,
+                ..failed_record(&format!("previous-{i}"))
+            })
+            .collect();
+        std::fs::write(
+            &file,
+            serde_json::to_vec(&Persisted {
+                active: vec![],
+                ended,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let restored = AgentRegistry::load_file(&file, &[]);
+        let candidates = restored.retired_codex_cli();
+        assert_eq!(candidates.len(), MAX_ENDED);
+        assert_eq!(candidates[0]["seq"], 1);
+        assert_eq!(candidates[0]["sessionId"], "previous-1");
+        assert!(candidates
+            .iter()
+            .all(|row| row.get("lastTurnResult").is_none()));
+    }
+
     #[test]
     fn touch_activity_only_existing() {
         let r = reg();
@@ -3989,7 +4209,7 @@ mod tests {
         let mut inner = registry.inner.lock().unwrap();
         assert_eq!(inner.ended.front().unwrap().state, AgentState::Ended);
         for i in 0..30 {
-            push_ended(&mut inner.ended, failed_record(&format!("ordinary-{i}")));
+            push_ended(&mut inner, failed_record(&format!("ordinary-{i}")));
         }
         assert_eq!(inner.ended.len(), MAX_ENDED + 1);
         let saved = serde_json::to_vec(&Persisted {

@@ -9,6 +9,9 @@
 
 use super::client::FeishuClient;
 use super::ws::{FeishuWs, WsEvent};
+#[cfg(target_os = "macos")]
+use crate::autochannel::{classify, Command, Parsed};
+use crate::channels::feishu;
 use crate::config::FeishuChannelConfig;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -278,25 +281,7 @@ async fn reader_task(mut ws: FeishuWs, routes: Arc<Mutex<Routes>>, alive: Arc<At
                     let _ = write_complete.send(());
                 }
             }
-            WsEvent::Message(event) => {
-                dispatch_observers(&routes, &event);
-                let oid = event
-                    .get("sender")
-                    .and_then(|s| s.get("sender_id"))
-                    .and_then(|i| i.get("open_id"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if oid.is_empty() {
-                    continue;
-                }
-                let sink = {
-                    let r = routes.lock().unwrap();
-                    r.loose.get(oid).and_then(|rid| r.sinks.get(rid).cloned())
-                };
-                if let Some(tx) = sink {
-                    let _ = tx.send(FsInbound::Message(event));
-                }
-            }
+            WsEvent::Message(event) => dispatch_message(&routes, event),
         }
     }
     // 连接彻底断开：标记不可用并清空 sinks → 各会话 recv() 得到 None 而结束。
@@ -304,20 +289,85 @@ async fn reader_task(mut ws: FeishuWs, routes: Arc<Mutex<Routes>>, alive: Arc<At
     routes.lock().unwrap().sinks.clear();
 }
 
-/// 向所有存活的消息观察者广播一条原始事件（顺带清理已失效的发送端）。
-fn dispatch_observers(routes: &Arc<Mutex<Routes>>, event: &Value) {
-    let mut r = routes.lock().unwrap();
-    if r.observers.is_empty() {
+fn dispatch_message(routes: &Mutex<Routes>, event: Value) {
+    let sink = {
+        let mut r = routes.lock().unwrap();
+        r.observers.retain(|tx| tx.send(event.clone()).is_ok());
+        let oid = feishu::event_open_id(&event);
+        if oid.is_empty() {
+            return;
+        }
+        r.loose.get(oid).and_then(|rid| r.sinks.get(rid).cloned())
+    };
+    let Some(tx) = sink else {
+        return;
+    };
+    // Only the command observer may handle an explicit interjection. A pending
+    // question must keep waiting even if its card fell back to a plain text reply.
+    #[cfg(target_os = "macos")]
+    if event["message"]["chat_type"] == "p2p"
+        && matches!(
+            classify(&feishu::message_text(&event)),
+            Parsed::Command(Command::Msg(Some(_), Some(_)))
+        )
+    {
         return;
     }
-    r.observers.retain(|tx| tx.send(event.clone()).is_ok());
+    let _ = tx.send(FsInbound::Message(event));
 }
 
 #[cfg(test)]
 mod tests {
-    use super::CardAck;
+    use super::{dispatch_message, CardAck, FsInbound, FsRouter};
     use serde_json::json;
     use tokio::sync::oneshot;
+
+    #[test]
+    fn numbered_direct_messages_bypass_card_and_fallback_answers_on_macos() {
+        let router = std::sync::Arc::new(FsRouter {
+            app_id: "app".into(),
+            routes: Default::default(),
+            next_route: Default::default(),
+            alive: Default::default(),
+            task: Default::default(),
+        });
+        let mut observer = router.observe_message();
+        let mut question = router.register();
+        for card in [Some("card"), None] {
+            question.set_active(card, "user");
+            for (chat, kind, text, reserved) in [
+                ("p2p", "text", "/msg 7 check this\n  and this", true),
+                ("p2p", "text", " !插话 7 continue ", true),
+                ("p2p", "text", "/MSG 7 continue", true),
+                ("p2p", "text", "1", false),
+                ("p2p", "text", "my answer", false),
+                ("p2p", "text", "/msg 7  ", false),
+                ("p2p", "text", "/msg continue", false),
+                ("p2p", "text", "/status", false),
+                ("group", "text", "/msg 7 continue", false),
+                ("p2p", "image", "/msg 7 continue", false),
+            ] {
+                let event = json!({
+                    "sender": {"sender_id": {"open_id": "user"}},
+                    "message": {
+                        "message_id": "original-id", "chat_type": chat, "message_type": kind,
+                        "content": json!({"text": text}).to_string(),
+                    }
+                });
+                dispatch_message(&router.routes, event.clone());
+                assert_eq!(observer.try_recv().unwrap(), event);
+                assert!(observer.try_recv().is_err());
+                if cfg!(target_os = "macos") && reserved {
+                    assert!(question.try_recv().is_none(), "{card:?}: {text}");
+                } else {
+                    assert!(
+                        matches!(question.try_recv(), Some(FsInbound::Message(value)) if value == event)
+                    );
+                }
+            }
+            question.clear_active(card, "user");
+        }
+    }
 
     #[tokio::test]
     async fn terminal_ack_waits_for_websocket_write() {

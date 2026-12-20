@@ -885,7 +885,7 @@ fn parse_reply(text: &str, options: &[String]) -> (Vec<String>, Option<String>) 
 }
 
 /// 取消息发送者 open_id。
-fn event_open_id(event: &Value) -> &str {
+pub(crate) fn event_open_id(event: &Value) -> &str {
     event
         .get("sender")
         .and_then(|s| s.get("sender_id"))
@@ -895,7 +895,7 @@ fn event_open_id(event: &Value) -> &str {
 }
 
 /// 取聊天消息的纯文本内容（仅 `text` 类型有；其它类型返回空串）。用于判断是否斜线命令。
-fn message_text(event: &Value) -> String {
+pub(crate) fn message_text(event: &Value) -> String {
     match parse_message(event) {
         Some((t, _, content)) if t == "text" => content
             .get("text")

@@ -1010,7 +1010,7 @@ pub(super) async fn handle_select_card_action(
         PickerKind::Status => {
             // 单选卡不动：先空 ACK，再回纯文本详情（可继续点其它 agent）。
             let _ = ack.send(None);
-            let snapshot = state.agents.snapshot();
+            let snapshot = status_snapshot(state, channel_id).await;
             let text = status_detail_by_session(&snapshot, &session_id, channel_id, lang);
             let _ = reply_channel_text(channel_id, &config, &text).await;
             // 卡片点『查看』＝在该渠道操作 → 设为活跃槽（补齐与 /status 文本命令的一致性）。
