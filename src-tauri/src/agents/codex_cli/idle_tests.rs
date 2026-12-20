@@ -54,6 +54,13 @@ fn ours() -> Value {
 
 /// Replay precisely one exchange. Any extra requests (including a retry) fail the test.
 fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
+    fixture_with_changes(steps, None)
+}
+
+fn fixture_with_changes(
+    steps: Vec<Step>,
+    changes: Option<mpsc::Sender<()>>,
+) -> (TempDir, JoinHandle<()>) {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let control = home.path().join("app-server-control");
     std::fs::create_dir(&control).unwrap();
@@ -67,7 +74,8 @@ fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
             ("initialize", json!({"userAgent":"codex/0.177.4"})),
             ("initialized", Value::Null),
         ];
-        for (method, mut result) in initial.into_iter().chain(steps) {
+        let mut steps = initial.into_iter().chain(steps).peekable();
+        while let Some((method, mut result)) = steps.next() {
             let frame = ws.next().await.unwrap().unwrap();
             let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             assert_eq!(request["method"], method);
@@ -113,6 +121,12 @@ fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
                 }
                 other => panic!("unexpected method {other}"),
             }
+            // The next write can precede the start acknowledgement or a stale read.
+            if !input.is_null() && steps.peek().is_some() {
+                if let Some(tx) = &changes {
+                    tx.try_send(()).unwrap();
+                }
+            }
             let response = if result.get("error").is_some() {
                 json!({"id":request["id"],"error":result["error"]})
             } else {
@@ -122,9 +136,107 @@ fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
                 .await
                 .unwrap();
         }
+        drop(changes);
         assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
     });
     (home, handle)
+}
+
+#[tokio::test]
+async fn confirm_only_on_rollout_changes_even_when_the_server_projection_lags() {
+    for (items, expected) in [
+        (json!([ours()]), SubmitOutcome::Started),
+        (
+            json!([{"type":"userMessage","clientId":"local"},ours()]),
+            SubmitOutcome::Interjected,
+        ),
+        (json!([]), SubmitOutcome::Unknown),
+    ] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (home, server) = fixture_with_changes(
+            vec![
+                submitted(),
+                previous(),
+                history(json!([])),
+                history(json!([])),
+                history(items),
+            ],
+            Some(tx),
+        );
+        let mut connection = connect(home.path()).await.unwrap();
+        let result = submit_once(
+            &mut connection,
+            SID,
+            BODY,
+            "previous",
+            || true,
+            Some(&mut rx),
+        )
+        .await;
+        drop(connection);
+        server.await.unwrap();
+        assert_eq!(result, expected);
+    }
+}
+
+#[tokio::test]
+async fn a_silent_watch_never_prompts_a_read_or_overrides_a_rejection() {
+    for (reply, expected) in [
+        (submitted(), SubmitOutcome::Unknown),
+        (
+            ("turn/start", json!({"error":{"code":-32602}})),
+            SubmitOutcome::Rejected,
+        ),
+    ] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (home, server) = fixture_with_changes(vec![reply], Some(tx));
+        let mut connection = connect(home.path()).await.unwrap();
+        let result = submit_once(
+            &mut connection,
+            SID,
+            BODY,
+            "previous",
+            || true,
+            Some(&mut rx),
+        )
+        .await;
+        drop(connection);
+        server.await.unwrap();
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+fn watch_only_changes_to_the_exact_session_file_in_this_profile() {
+    use notify::event::{AccessKind, ModifyKind};
+    use notify::{Event, EventKind};
+    use std::os::unix::fs::symlink;
+
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions/2026/01/02");
+    std::fs::create_dir_all(&sessions).unwrap();
+    let name = format!("rollout-2026-01-02T03-04-05-{SID}.jsonl");
+    let file = sessions.join(&name);
+    let other = home.path().join(&name);
+    std::fs::write(&file, []).unwrap();
+    std::fs::write(&other, []).unwrap();
+    let path = rollout_path(home.path(), SID, &file).unwrap();
+    assert_eq!(path, file.canonicalize().unwrap());
+    assert!(rollout_path(home.path(), "other", &file).is_none());
+    assert!(rollout_path(home.path(), SID, &other).is_none());
+    assert!(rollout_path(home.path(), SID, Path::new(&name)).is_none());
+    let link = sessions.join("alias");
+    symlink(&other, &link).unwrap();
+    assert!(rollout_path(home.path(), SID, &link).is_none());
+
+    let change = Event::new(EventKind::Modify(ModifyKind::Any));
+    assert!(rollout_changed(
+        &change.clone().add_path(path.clone()),
+        &path
+    ));
+    assert!(!rollout_changed(&change.add_path(other), &path));
+    let access = Event::new(EventKind::Access(AccessKind::Any)).add_path(path.clone());
+    assert!(!rollout_changed(&access, &path));
 }
 
 async fn check(steps: Vec<Step>, expected: SubmitOutcome) {

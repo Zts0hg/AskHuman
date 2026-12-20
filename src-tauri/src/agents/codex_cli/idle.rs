@@ -1,12 +1,15 @@
 //! Short-lived connections to the local server that already owns the requested thread.
-//! This path never resumes a thread or installs a listener for the new turn.
+//! This path never resumes a thread or subscribes to its app-server events.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
+use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 
-use super::Connection;
+use super::{Connection, REQUEST_TIMEOUT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmitOutcome {
@@ -58,7 +61,10 @@ async fn loaded(server: &mut Connection) -> Result<HashSet<String>, SubmitOutcom
     }
 }
 
-async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOutcome> {
+async fn require_idle(
+    server: &mut Connection,
+    sid: &str,
+) -> Result<Option<PathBuf>, SubmitOutcome> {
     let response = server
         .exchange("thread/read", json!({"threadId":sid,"includeTurns":false}))
         .await
@@ -77,7 +83,7 @@ async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOu
         return Err(SubmitOutcome::Rejected);
     }
     match thread["status"]["type"].as_str() {
-        Some("idle") => Ok(()),
+        Some("idle") => Ok(thread["path"].as_str().map(PathBuf::from)),
         Some("active") => Err(SubmitOutcome::Working),
         Some("notLoaded") => Err(SubmitOutcome::Unloaded),
         _ => Err(SubmitOutcome::Rejected),
@@ -123,11 +129,14 @@ async fn latest_turn(server: &mut Connection, sid: &str, view: &str) -> Option<V
         .filter(|turn| turn.get("threadId").is_none_or(|id| id == sid))
 }
 
-async fn preflight(server: &mut Connection, sid: &str) -> Result<String, SubmitOutcome> {
+async fn preflight(
+    server: &mut Connection,
+    sid: &str,
+) -> Result<(String, Option<PathBuf>), SubmitOutcome> {
     if !loaded(server).await?.contains(sid) {
         return Err(SubmitOutcome::Unloaded);
     }
-    require_idle(server, sid).await?;
+    let path = require_idle(server, sid).await?;
     let previous = latest_turn(server, sid, "notLoaded")
         .await
         .ok_or(SubmitOutcome::Unavailable)?;
@@ -139,8 +148,54 @@ async fn preflight(server: &mut Connection, sid: &str) -> Result<String, SubmitO
     previous["id"]
         .as_str()
         .filter(|id| !id.is_empty())
-        .map(str::to_owned)
+        .map(|id| (id.to_owned(), path))
         .ok_or(SubmitOutcome::Rejected)
+}
+
+fn rollout_path(home: &Path, sid: &str, path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let path = path.canonicalize().ok()?;
+    if !path.starts_with(home.canonicalize().ok()?.join("sessions")) {
+        return None;
+    }
+    let metadata = path.metadata().ok()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return None;
+    }
+    // Codex uses rollout-<19-character timestamp>-<thread>[_<rollout>].jsonl.
+    let ids = path
+        .file_name()?
+        .to_str()?
+        .strip_prefix("rollout-")?
+        .strip_suffix(".jsonl")?
+        .get(19..)?
+        .strip_prefix('-')?;
+    let thread_id = ids.split_once('_').map_or(ids, |(thread, _)| thread);
+    (thread_id == sid).then_some(path)
+}
+
+fn rollout_changed(event: &notify::Event, path: &Path) -> bool {
+    matches!(
+        event.kind,
+        notify::EventKind::Modify(_) | notify::EventKind::Create(_)
+    ) && event.paths.iter().any(|changed| changed == path)
+}
+
+/// A write only wakes the verifier. The app-server provides all delivery evidence.
+fn watch_rollout(path: PathBuf) -> Option<(notify::RecommendedWatcher, mpsc::Receiver<()>)> {
+    let (tx, rx) = mpsc::channel(1);
+    let target = path.clone();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        if event.is_ok_and(|event| rollout_changed(&event, &target)) {
+            // Coalesce writes while a previous read is in flight.
+            let _ = tx.try_send(());
+        }
+    })
+    .ok()?;
+    watcher.watch(&path, RecursiveMode::NonRecursive).ok()?;
+    Some((watcher, rx))
 }
 
 pub(crate) async fn submit_idle(
@@ -156,10 +211,34 @@ pub(crate) async fn submit_idle(
         Ok(server) => server,
         Err(reason) => return reason,
     };
-    let previous = match preflight(&mut server, sid).await {
+    let (previous, path) = match preflight(&mut server, sid).await {
         Ok(previous) => previous,
         Err(reason) => return reason,
     };
+    // Register before sending so a write racing the acknowledgement is retained.
+    let mut watch = path
+        .as_deref()
+        .and_then(|path| rollout_path(home, sid, path))
+        .and_then(watch_rollout);
+    submit_once(
+        &mut server,
+        sid,
+        body,
+        &previous,
+        still_allowed,
+        watch.as_mut().map(|(_, rx)| rx),
+    )
+    .await
+}
+
+async fn submit_once(
+    server: &mut Connection,
+    sid: &str,
+    body: &str,
+    previous: &str,
+    still_allowed: impl FnOnce() -> bool,
+    mut changes: Option<&mut mpsc::Receiver<()>>,
+) -> SubmitOutcome {
     let input_id = uuid::Uuid::new_v4().to_string();
     let params = json!({
         "threadId":sid, "clientUserMessageId":input_id,
@@ -188,15 +267,32 @@ pub(crate) async fn submit_idle(
     if turn_id.is_empty() || turn_id == previous {
         return SubmitOutcome::Unknown;
     }
-    // Both a start and a steer return an in-progress turn. Read its actual
-    // user items once, without ever retrying an ambiguous submission.
-    let Some(turn) = latest_turn(&mut server, sid, "full").await else {
-        return SubmitOutcome::Unknown;
-    };
-    if turn["id"] != turn_id || turn["itemsView"] != "full" {
-        return SubmitOutcome::Unknown;
-    }
-    classify_input(&turn, &input_id)
+    // Both a start and a steer return an in-progress turn. The server can still
+    // show the previous turn or empty items across several rollout writes.
+    tokio::time::timeout(REQUEST_TIMEOUT, async {
+        loop {
+            if let Some(rx) = &mut changes {
+                if rx.recv().await.is_none() {
+                    return SubmitOutcome::Unknown;
+                }
+            }
+            let Some(turn) = latest_turn(server, sid, "full").await else {
+                return SubmitOutcome::Unknown;
+            };
+            if turn["id"] == turn_id && turn["itemsView"] == "full" {
+                let outcome = classify_input(&turn, &input_id);
+                if outcome != SubmitOutcome::Unknown {
+                    return outcome;
+                }
+            }
+            // With no usable file watch, allow exactly one immediate read.
+            if changes.is_none() {
+                return SubmitOutcome::Unknown;
+            }
+        }
+    })
+    .await
+    .unwrap_or(SubmitOutcome::Unknown)
 }
 
 fn classify_input(turn: &Value, input_id: &str) -> SubmitOutcome {
