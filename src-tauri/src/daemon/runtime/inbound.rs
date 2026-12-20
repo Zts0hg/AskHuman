@@ -418,6 +418,10 @@ pub(super) async fn handle_msg_cmd(
                 match feishu_cli::dispatch(state, config, _event, _seq, &content, lang, &claims)
                     .await
                 {
+                    feishu_cli::Handled::Idle(outcome) => {
+                        feishu_cli::send_idle_receipt(config, outcome, lang).await;
+                        return;
+                    }
                     feishu_cli::Handled::Reply(text) => {
                         let _ = reply_channel_text(channel_id, config, &text).await;
                         return;

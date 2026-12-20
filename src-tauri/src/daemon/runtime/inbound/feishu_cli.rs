@@ -136,6 +136,7 @@ pub(super) enum Handled {
     Other,
     Silent,
     Reply(String),
+    Idle(SubmitOutcome),
 }
 
 pub(super) async fn dispatch(
@@ -197,7 +198,7 @@ pub(super) async fn dispatch(
         return working();
     }
     let Some(home) = home_for(sid) else {
-        return Handled::Reply(receipt(SubmitOutcome::Unavailable, lang));
+        return Handled::Idle(SubmitOutcome::Unavailable);
     };
     let can_start = || {
         !state.registry.waiting_for_session(sid)
@@ -207,7 +208,7 @@ pub(super) async fn dispatch(
             && still_authorized()
     };
     if !can_start() {
-        return Handled::Reply(receipt(SubmitOutcome::Rejected, lang));
+        return Handled::Idle(SubmitOutcome::Rejected);
     }
     let result = codex_cli::submit_idle(&home, sid, body, can_start).await;
     if matches!(result, SubmitOutcome::Working | SubmitOutcome::Rejected)
@@ -216,7 +217,28 @@ pub(super) async fn dispatch(
     {
         return working();
     }
-    Handled::Reply(receipt(result, lang))
+    Handled::Idle(result)
+}
+
+/// Only a delivery result crosses this boundary. A failed receipt must never
+/// re-enter dispatch, submit another turn or append an interjection.
+pub(super) async fn send_idle_receipt(config: &AppConfig, outcome: SubmitOutcome, lang: Lang) {
+    use crate::feishu::client::{receipt_failure_kind, FeishuClient};
+
+    let started = std::time::Instant::now();
+    let result = match FeishuClient::new(&config.channels.feishu) {
+        Ok(client) => client.send_cli_receipt(&receipt(outcome, lang)).await,
+        Err(error) => Err(error),
+    };
+    let delivery = match &result {
+        Ok(id) if id.is_empty() => "no-message-id",
+        Ok(_) => "accepted",
+        Err(error) => receipt_failure_kind(error),
+    };
+    log(&format!(
+        "feishu CLI receipt: outcome={outcome:?} delivery={delivery} elapsed_ms={}",
+        started.elapsed().as_millis()
+    ));
 }
 
 fn receipt(outcome: SubmitOutcome, lang: Lang) -> String {
@@ -492,9 +514,7 @@ mod tests {
             dir.path(),
         )
         .await;
-        assert!(
-            matches!(result, Handled::Reply(s) if s == receipt(SubmitOutcome::Rejected, Lang::En))
-        );
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Rejected)));
         assert!(state.registry.waiting_for_session(sid));
         assert_eq!(state.interject.pending_count(sid), 0);
     }
