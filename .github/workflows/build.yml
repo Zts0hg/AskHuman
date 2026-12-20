@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 env:
-  TEST_SHA: 'cd91288882cf26c1a60eb95d33aa957a300eb29b'
-  TEST_TREE: '8df576a751a77ff80ed0a7f57bd5e5a29318cd55'
+  TEST_SHA: '4c8e3b6171df07b6777152d01b5c78218c9af3a2'
+  TEST_TREE: '43fb0fe126ea5b2b48be12e15b0a27c9d8b2b3af'
 
 jobs:
   verify:
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [rust, install]
+        lane: [rust, install, frontend]
     defaults:
       run:
         shell: bash
@@ -50,18 +50,26 @@ jobs:
           node-version: 24
           cache: pnpm
       - uses: dtolnay/rust-toolchain@stable
+        if: matrix.lane != 'frontend'
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        if: matrix.lane != 'frontend'
         with:
           workspaces: src-tauri
           key: feishu-sdk26-${{ matrix.lane }}
-      - name: Build frontend for native tests
-        if: matrix.lane == 'rust'
+      - name: Build frontend for tests
+        if: matrix.lane != 'install'
         run: |
           pnpm install --frozen-lockfile
           pnpm build
+      - name: Run the frontend and script tests
+        if: matrix.lane == 'frontend'
+        run: |
+          pnpm test
+          git diff --exit-code HEAD
       - name: Run the complete native test suite and Clippy, or install the Dev binary
+        if: matrix.lane != 'frontend'
         run: |
           set -euo pipefail
           unset ASKHUMAN_RESOLVED_TARGET_V1 INSTALL_DIR

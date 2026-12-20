@@ -2,6 +2,7 @@ use super::*;
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
 use tokio::net::UnixListener;
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -150,7 +151,7 @@ async fn confirm_only_on_rollout_changes_even_when_the_server_projection_lags() 
         ),
         (json!([]), SubmitOutcome::Unknown),
     ] {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
         let (home, server) = fixture_with_changes(
             vec![
                 submitted(),
@@ -168,7 +169,7 @@ async fn confirm_only_on_rollout_changes_even_when_the_server_projection_lags() 
             BODY,
             "previous",
             || true,
-            Some(&mut rx),
+            Some(RolloutChanges::Synthetic(rx)),
         )
         .await;
         drop(connection);
@@ -186,7 +187,7 @@ async fn a_silent_watch_never_prompts_a_read_or_overrides_a_rejection() {
             SubmitOutcome::Rejected,
         ),
     ] {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(1);
         let (home, server) = fixture_with_changes(vec![reply], Some(tx));
         let mut connection = connect(home.path()).await.unwrap();
         let result = submit_once(
@@ -195,7 +196,7 @@ async fn a_silent_watch_never_prompts_a_read_or_overrides_a_rejection() {
             BODY,
             "previous",
             || true,
-            Some(&mut rx),
+            Some(RolloutChanges::Synthetic(rx)),
         )
         .await;
         drop(connection);
@@ -206,8 +207,6 @@ async fn a_silent_watch_never_prompts_a_read_or_overrides_a_rejection() {
 
 #[test]
 fn watch_only_changes_to_the_exact_session_file_in_this_profile() {
-    use notify::event::{AccessKind, ModifyKind};
-    use notify::{Event, EventKind};
     use std::os::unix::fs::symlink;
 
     let home = tempfile::tempdir().unwrap();
@@ -227,14 +226,36 @@ fn watch_only_changes_to_the_exact_session_file_in_this_profile() {
     symlink(&other, &link).unwrap();
     assert!(rollout_path(home.path(), SID, &link).is_none());
 
-    let change = Event::new(EventKind::Modify(ModifyKind::Any));
-    assert!(rollout_changed(
-        &change.clone().add_path(path.clone()),
-        &path
-    ));
-    assert!(!rollout_changed(&change.add_path(other), &path));
-    let access = Event::new(EventKind::Access(AccessKind::Any)).add_path(path.clone());
-    assert!(!rollout_changed(&access, &path));
+    std::fs::hard_link(&file, sessions.join("alias-hard")).unwrap();
+    assert!(rollout_path(home.path(), SID, &file).is_none());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn consecutive_rollout_appends_are_observed_without_closing_the_writer() {
+    use std::io::Write;
+
+    let home = tempfile::tempdir().unwrap();
+    let sessions = home.path().join("sessions");
+    std::fs::create_dir(&sessions).unwrap();
+    let path = sessions.join(format!("rollout-2026-01-02T03-04-05-{SID}.jsonl"));
+    let mut writer = std::fs::OpenOptions::new()
+        .create_new(true)
+        .append(true)
+        .open(&path)
+        .unwrap();
+    let path = rollout_path(home.path(), SID, &path).unwrap();
+    let Some(RolloutChanges::File(watch)) = watch_rollout(path) else {
+        panic!("could not watch the rollout");
+    };
+    // A real recorder already holds the file open at registration. Both writes
+    // precede the wait, as they can during the start acknowledgement and a read.
+    for _ in 0..2 {
+        writer.write_all(b"{}\n").unwrap();
+        writer.flush().unwrap();
+        assert_eq!(watch.queue.wait(None).unwrap(), [Ready::FileChanged]);
+    }
+    drop(writer);
 }
 
 async fn check(steps: Vec<Step>, expected: SubmitOutcome) {
@@ -353,6 +374,8 @@ async fn never_retry_or_credit_an_unrelated_or_unproven_start() {
         history(json!([{"type":"userMessage","clientId":"other"}])),
         history(json!([{"type":"userMessage","content":[{"type":"text","text":BODY}]}])),
         history(json!([ours(), ours()])),
+        history(json!([{"type":"agentMessage","text":"prior work"},ours()])),
+        history(json!([{"type":"commandExecution"},ours()])),
         stale,
         partial,
     ] {

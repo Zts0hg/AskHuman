@@ -4,12 +4,15 @@
 use std::collections::HashSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
 
-use notify::{RecursiveMode, Watcher};
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::time::Instant;
 
 use super::{Connection, REQUEST_TIMEOUT};
+#[cfg(target_os = "macos")]
+use crate::kqueue::{Kqueue, Ready};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SubmitOutcome {
@@ -176,26 +179,71 @@ fn rollout_path(home: &Path, sid: &str, path: &Path) -> Option<PathBuf> {
     (thread_id == sid).then_some(path)
 }
 
-fn rollout_changed(event: &notify::Event, path: &Path) -> bool {
-    matches!(
-        event.kind,
-        notify::EventKind::Modify(_) | notify::EventKind::Create(_)
-    ) && event.paths.iter().any(|changed| changed == path)
+#[cfg(target_os = "macos")]
+struct WatchedRollout {
+    queue: Kqueue,
+    // EVFILT_VNODE observes this descriptor until it closes.
+    _file: std::fs::File,
 }
 
-/// A write only wakes the verifier. The app-server provides all delivery evidence.
-fn watch_rollout(path: PathBuf) -> Option<(notify::RecommendedWatcher, mpsc::Receiver<()>)> {
-    let (tx, rx) = mpsc::channel(1);
-    let target = path.clone();
-    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-        if event.is_ok_and(|event| rollout_changed(&event, &target)) {
-            // Coalesce writes while a previous read is in flight.
-            let _ = tx.try_send(());
+enum RolloutChanges {
+    #[cfg(target_os = "macos")]
+    File(Arc<WatchedRollout>),
+    #[cfg(test)]
+    Synthetic(tokio::sync::mpsc::Receiver<()>),
+}
+
+impl RolloutChanges {
+    /// A write only wakes the verifier. The app-server provides all delivery evidence.
+    async fn changed(&mut self, deadline: Instant) -> bool {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::File(watch) => {
+                let watch = Arc::clone(watch);
+                // Bound the kernel wait itself even if the caller cancels the future.
+                tokio::task::spawn_blocking(move || {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    !remaining.is_zero()
+                        && watch
+                            .queue
+                            .wait(Some(remaining))
+                            .is_ok_and(|events| events == [Ready::FileChanged])
+                })
+                .await
+                .unwrap_or(false)
+            }
+            #[cfg(test)]
+            Self::Synthetic(rx) => Instant::now() < deadline && rx.recv().await.is_some(),
         }
-    })
-    .ok()?;
-    watcher.watch(&path, RecursiveMode::NonRecursive).ok()?;
-    Some((watcher, rx))
+    }
+}
+
+// Codex keeps its writer open across turns. FSEvents can miss those appends.
+#[cfg(target_os = "macos")]
+fn watch_rollout(path: PathBuf) -> Option<RolloutChanges> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        return None;
+    }
+    let queue = Kqueue::new().ok()?;
+    queue.watch_file(file.as_raw_fd()).ok()?;
+    Some(RolloutChanges::File(Arc::new(WatchedRollout {
+        queue,
+        _file: file,
+    })))
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+fn watch_rollout(_path: PathBuf) -> Option<RolloutChanges> {
+    None
 }
 
 pub(crate) async fn submit_idle(
@@ -216,19 +264,11 @@ pub(crate) async fn submit_idle(
         Err(reason) => return reason,
     };
     // Register before sending so a write racing the acknowledgement is retained.
-    let mut watch = path
+    let watch = path
         .as_deref()
         .and_then(|path| rollout_path(home, sid, path))
         .and_then(watch_rollout);
-    submit_once(
-        &mut server,
-        sid,
-        body,
-        &previous,
-        still_allowed,
-        watch.as_mut().map(|(_, rx)| rx),
-    )
-    .await
+    submit_once(&mut server, sid, body, &previous, still_allowed, watch).await
 }
 
 async fn submit_once(
@@ -237,7 +277,7 @@ async fn submit_once(
     body: &str,
     previous: &str,
     still_allowed: impl FnOnce() -> bool,
-    mut changes: Option<&mut mpsc::Receiver<()>>,
+    mut changes: Option<RolloutChanges>,
 ) -> SubmitOutcome {
     let input_id = uuid::Uuid::new_v4().to_string();
     let params = json!({
@@ -269,10 +309,11 @@ async fn submit_once(
     }
     // Both a start and a steer return an in-progress turn. The server can still
     // show the previous turn or empty items across several rollout writes.
-    tokio::time::timeout(REQUEST_TIMEOUT, async {
+    let deadline = Instant::now() + REQUEST_TIMEOUT;
+    tokio::time::timeout_at(deadline, async {
         loop {
-            if let Some(rx) = &mut changes {
-                if rx.recv().await.is_none() {
+            if let Some(watch) = &mut changes {
+                if !watch.changed(deadline).await {
                     return SubmitOutcome::Unknown;
                 }
             }
@@ -300,22 +341,23 @@ fn classify_input(turn: &Value, input_id: &str) -> SubmitOutcome {
         return SubmitOutcome::Unknown;
     };
     let mut position = SubmitOutcome::Started;
-    let mut outcome = SubmitOutcome::Unknown;
+    let mut outcome = None;
     for item in items {
         let Some(kind) = item["type"].as_str() else {
             return SubmitOutcome::Unknown;
         };
         if kind == "userMessage" {
-            if item["clientId"] == input_id {
-                if outcome != SubmitOutcome::Unknown {
-                    return SubmitOutcome::Unknown;
-                }
-                outcome = position;
+            if item["clientId"] == input_id && outcome.replace(position).is_some() {
+                return SubmitOutcome::Unknown;
             }
             position = SubmitOutcome::Interjected;
+        } else if position == SubmitOutcome::Started {
+            // An autonomous turn can already be running without a user item.
+            // The first user message alone cannot prove that it started that work.
+            position = SubmitOutcome::Unknown;
         }
     }
-    outcome
+    outcome.unwrap_or(SubmitOutcome::Unknown)
 }
 
 #[cfg(test)]
