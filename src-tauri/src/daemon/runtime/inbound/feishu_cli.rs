@@ -93,6 +93,11 @@ pub(super) async fn status(state: &ServerState) -> Value {
     project(state.agents.snapshot(), retired, &available)
 }
 
+fn marker(root: &Path, app: &str, sender: &str, id: &str) -> PathBuf {
+    let scope = format!("feishu:{app}:{sender}");
+    root.join(super::super::agent_control::operation_id(&scope, id))
+}
+
 // An event can be redelivered to another listener after a reconnect or a state
 // transition. Reserve the original identity before any operation on the CLI or
 // the interjection store. The private marker contains no text or raw identifier.
@@ -101,8 +106,6 @@ fn claim(root: &Path, app: &str, sender: &str, id: &str) -> std::io::Result<bool
     if id.trim().is_empty() {
         return Err(std::io::ErrorKind::InvalidInput.into());
     }
-    let scope = format!("feishu:{app}:{sender}");
-    let key = super::super::agent_control::operation_id(&scope, id);
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -111,7 +114,7 @@ fn claim(root: &Path, app: &str, sender: &str, id: &str) -> std::io::Result<bool
         .write(true)
         .mode(0o600)
         .create_new(true)
-        .open(root.join(key))
+        .open(marker(root, app, sender, id))
     {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
@@ -144,7 +147,18 @@ pub(super) async fn dispatch(
     lang: Lang,
     claims: &Path,
 ) -> Handled {
-    if !authorized(event, config) {
+    let still_authorized = || {
+        let current = state.config_snapshot();
+        current.channels.feishu.app_id == config.channels.feishu.app_id
+            && authorized(event, &current)
+    };
+    if !authorized(event, config) || !still_authorized() {
+        return Handled::Silent;
+    }
+    let bot = &config.channels.feishu;
+    let id = event["message"]["message_id"].as_str().unwrap_or_default();
+    // A daemon restart may have assigned this number to an unrelated agent.
+    if !id.is_empty() && marker(claims, bot.app_id.trim(), bot.open_id.trim(), id).exists() {
         return Handled::Silent;
     }
     let Some(record) = target(state, seq) else {
@@ -162,8 +176,6 @@ pub(super) async fn dispatch(
     let Some(sid) = record["sessionId"].as_str().filter(|s| !s.is_empty()) else {
         return Handled::Reply(receipt(SubmitOutcome::Rejected, lang));
     };
-    let bot = &config.channels.feishu;
-    let id = event["message"]["message_id"].as_str().unwrap_or_default();
     match claim(claims, bot.app_id.trim(), bot.open_id.trim(), id) {
         Ok(true) => {}
         Ok(false) => return Handled::Silent,
@@ -175,8 +187,12 @@ pub(super) async fn dispatch(
         }
     }
 
-    let working =
-        || Handled::Reply(deliver_msg(state, "feishu", sid, body, lang).unwrap_or_else(|s| s));
+    let working = || {
+        if !still_authorized() {
+            return Handled::Silent;
+        }
+        Handled::Reply(deliver_msg(state, "feishu", sid, body, lang).unwrap_or_else(|s| s))
+    };
     if record["state"] == "working" {
         return working();
     }
@@ -188,10 +204,7 @@ pub(super) async fn dispatch(
             && !state.agent_controls.pending(AgentKind::Codex, sid)
             && target(state, seq).is_some_and(|r| r["sessionId"] == sid && eligible(&r))
             && home_for(sid).as_ref() == Some(&home)
-            && {
-                let current = state.config_snapshot();
-                current.channels.feishu.app_id == bot.app_id && authorized(event, &current)
-            }
+            && still_authorized()
     };
     if !can_start() {
         return Handled::Reply(receipt(SubmitOutcome::Rejected, lang));
@@ -227,7 +240,6 @@ mod tests {
     use super::*;
     use crate::agents::interject::{PollOutcome, WaitOutcome};
     use crate::autochannel::{classify, find_by_seq, Command, Parsed};
-    use crate::daemon::runtime::test_state;
     use serde_json::json;
 
     #[test]
@@ -352,8 +364,9 @@ mod tests {
         }
         assert!(!is_cli(&json!({"kind":"codex","terminal":"codex-app"})));
         assert!(!is_cli(&json!({"kind":"claude"})));
+        assert!(eligible(&json!({"kind":"codex","state":"idle"})));
         assert!(!eligible(
-            &json!({"kind":"codex","waitingRequestId":"approval"})
+            &json!({"kind":"codex","state":"idle","waitingRequestId":"approval"})
         ));
     }
 
@@ -395,10 +408,22 @@ mod tests {
         };
         assert_eq!(receipt_channels, ["feishu"]);
         assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
-        state.config.lock().unwrap().channels.feishu.enabled = false;
+        // Prevent even a loopback connection in the detached receipt sender.
+        state
+            .config
+            .lock()
+            .unwrap()
+            .channels
+            .feishu
+            .app_secret
+            .clear();
         spawn_read_receipts(&state, sid, receipt_channels);
         assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
 
+        state.config.lock().unwrap().channels.feishu.enabled = false;
+        assert!(matches!(send("revoked").await, Handled::Silent));
+        assert_eq!(state.interject.pending_count(sid), 0);
+        state.config.lock().unwrap().channels.feishu.enabled = true;
         state.interject.composer_opened(sid);
         let PollOutcome::Hold(rx) = state.interject.poll(sid) else {
             panic!("no hook waiting")
@@ -413,6 +438,65 @@ mod tests {
         assert!(matches!(rx.await.unwrap(), WaitOutcome::Message(_)));
         assert_eq!(state.interject.pending_count(sid), 0);
         assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn replay_cannot_follow_a_reassigned_number_to_another_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let claims = dir.path().join("claims");
+        assert!(claim(&claims, "example", "sender", "old").unwrap());
+        state
+            .agents
+            .upsert_working(AgentKind::Claude, "different", None, None);
+        for (id, replay) in [("old", true), ("fresh", false)] {
+            let result = dispatch(&state, &config, &event(id), 1, "hello", Lang::En, &claims).await;
+            assert!(matches!(
+                (result, replay),
+                (Handled::Silent, true) | (Handled::Other, false)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_question_prevents_a_start_even_if_the_record_looks_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "pending";
+        state.agents.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnEnd,
+            sid,
+            None,
+            None,
+            now_secs(),
+        );
+        let task: TaskRequest = serde_json::from_value(json!({
+            "message": {"text":"Test question","files":[]},
+            "questions":[{"message":"Continue?","predefinedOptions":[]}],
+            "isMarkdown":true,"source":"Codex","lang":"en","project":"/tmp/project",
+            "agentKind":"codex","agentSessionId":sid
+        }))
+        .unwrap();
+        let (_entry, _rx) = state.registry.create(task, None);
+        assert!(state.registry.waiting_for_session(sid));
+        let result = dispatch(
+            &state,
+            &config,
+            &event("pending"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(
+            matches!(result, Handled::Reply(s) if s == receipt(SubmitOutcome::Rejected, Lang::En))
+        );
+        assert!(state.registry.waiting_for_session(sid));
+        assert_eq!(state.interject.pending_count(sid), 0);
     }
 
     #[test]
