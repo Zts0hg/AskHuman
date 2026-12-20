@@ -10,17 +10,61 @@ use serde_json::{json, Value};
 use std::time::Duration;
 
 const AUTH_ATTEMPTS: usize = 2;
-const CARD_SEND_ATTEMPTS: usize = 2;
+const MESSAGE_SEND_ATTEMPTS: usize = 2;
 #[cfg(not(test))]
-const CARD_RETRY_DELAY: Duration = Duration::from_millis(400);
+const MESSAGE_RETRY_DELAY: Duration = Duration::from_millis(400);
 #[cfg(test)]
-const CARD_RETRY_DELAY: Duration = Duration::from_millis(1);
+const MESSAGE_RETRY_DELAY: Duration = Duration::from_millis(1);
+
+enum MessageDelivery {
+    Once(&'static str),
+    Card,
+    #[cfg(target_os = "macos")]
+    CliReceipt,
+}
+
+type DescribeError = fn(&FeishuError) -> String;
+
+#[cfg(target_os = "macos")]
+pub(crate) fn receipt_failure_kind(error: &FeishuError) -> &'static str {
+    match error {
+        FeishuError::EmptyConfig(_) => "config",
+        FeishuError::Network(_) => "network",
+        FeishuError::Api { .. } => "api",
+        FeishuError::BadResponse { .. } => "bad_response",
+    }
+}
+
+// Receipt diagnostics and channel health must never include the response body or identifiers.
+#[cfg(target_os = "macos")]
+fn receipt_failure_summary(error: &FeishuError) -> String {
+    use std::fmt::Write;
+    let (code, status) = match error {
+        FeishuError::Api {
+            code, http_status, ..
+        } => (*code, *http_status),
+        FeishuError::BadResponse { http_status, .. } => (None, *http_status),
+        FeishuError::EmptyConfig(_) | FeishuError::Network(_) => (None, None),
+    };
+    let mut summary = format!("kind={}", receipt_failure_kind(error));
+    if let Some(code) = code {
+        let _ = write!(summary, " code={code}");
+    }
+    if let Some(status) = status {
+        let _ = write!(summary, " http_status={status}");
+    }
+    summary
+}
 
 /// 渠道健康登记（R7）：API 调用失败登记、成功清除。放在统一出口，覆盖发送/编辑/上传全部路径。
 fn track<T>(r: Result<T, FeishuError>) -> Result<T, FeishuError> {
+    track_with(r, ToString::to_string)
+}
+
+fn track_with<T>(r: Result<T, FeishuError>, describe: DescribeError) -> Result<T, FeishuError> {
     match &r {
         Ok(_) => crate::channels::health::clear("feishu"),
-        Err(e) => crate::channels::health::report("feishu", e.to_string()),
+        Err(e) => crate::channels::health::report("feishu", describe(e)),
     }
     r
 }
@@ -167,51 +211,55 @@ impl FeishuClient {
     /// 发送一条消息，返回 message_id（卡片后续 PATCH 收尾用）。`content` 会被序列化为 JSON 字符串。
     async fn send_message(
         &self,
-        msg_type: &str,
+        delivery: MessageDelivery,
         content: &Value,
-        retry_transient: bool,
     ) -> Result<String, FeishuError> {
+        let (msg_type, retry_label, describe): (&str, Option<&str>, DescribeError) = match delivery
+        {
+            MessageDelivery::Once(kind) => (kind, None, ToString::to_string),
+            MessageDelivery::Card => ("interactive", Some("card"), ToString::to_string),
+            #[cfg(target_os = "macos")]
+            MessageDelivery::CliReceipt => ("text", Some("CLI receipt"), receipt_failure_summary),
+        };
         let mut body = json!({
             "receive_id": self.open_id,
             "msg_type": msg_type,
             "content": content.to_string(),
         });
-        if retry_transient {
+        if retry_label.is_some() {
             // Feishu deduplicates message creations with the same UUID for one hour. Reuse this
-            // value across attempts so an ambiguous transport failure cannot create two cards.
+            // value across attempts so an ambiguous transport failure cannot create two messages.
             body["uuid"] = Value::String(uuid::Uuid::new_v4().to_string());
         }
 
         let result = async {
-            for attempt in 0..CARD_SEND_ATTEMPTS {
-                match self
+            for attempt in 0..MESSAGE_SEND_ATTEMPTS {
+                let response = self
                     .call_inner(
                         reqwest::Method::POST,
                         "/open-apis/im/v1/messages?receive_id_type=open_id",
                         body.clone(),
                     )
-                    .await
-                {
-                    Ok(value) => return Ok(value),
-                    Err(error)
-                        if retry_transient
-                            && attempt == 0
-                            && error.is_transient_message_create_failure() =>
+                    .await;
+                match (response, retry_label) {
+                    (Ok(value), _) => return Ok(value),
+                    (Err(error), Some(label))
+                        if attempt == 0 && error.is_transient_message_create_failure() =>
                     {
                         eprintln!(
-                            "[feishu] transient card creation failure; retrying once after {}ms: {}",
-                            CARD_RETRY_DELAY.as_millis(),
-                            error
+                            "[feishu] transient {label} creation failure; retrying once after {}ms: {}",
+                            MESSAGE_RETRY_DELAY.as_millis(),
+                            describe(&error)
                         );
-                        tokio::time::sleep(CARD_RETRY_DELAY).await;
+                        tokio::time::sleep(MESSAGE_RETRY_DELAY).await;
                     }
-                    Err(error) => return Err(error),
+                    (Err(error), _) => return Err(error),
                 }
             }
-            unreachable!("Feishu card creation attempts are bounded")
+            unreachable!("Feishu message creation attempts are bounded")
         }
         .await;
-        let v = track(result)?;
+        let v = track_with(result, describe)?;
         Ok(v.get("data")
             .and_then(|d| d.get("message_id"))
             .and_then(|m| m.as_str())
@@ -220,23 +268,35 @@ impl FeishuClient {
     }
 
     pub async fn send_text(&self, text: &str) -> Result<String, FeishuError> {
-        self.send_message("text", &json!({ "text": text }), false)
+        self.send_message(MessageDelivery::Once("text"), &json!({ "text": text }))
+            .await
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn send_cli_receipt(&self, text: &str) -> Result<String, FeishuError> {
+        self.send_message(MessageDelivery::CliReceipt, &json!({ "text": text }))
             .await
     }
 
     /// 发送互动卡片（卡片 JSON 直接作为 content）。返回 message_id。
     pub async fn send_card(&self, card: &Value) -> Result<String, FeishuError> {
-        self.send_message("interactive", card, true).await
+        self.send_message(MessageDelivery::Card, card).await
     }
 
     pub async fn send_image(&self, image_key: &str) -> Result<String, FeishuError> {
-        self.send_message("image", &json!({ "image_key": image_key }), false)
-            .await
+        self.send_message(
+            MessageDelivery::Once("image"),
+            &json!({ "image_key": image_key }),
+        )
+        .await
     }
 
     pub async fn send_file(&self, file_key: &str) -> Result<String, FeishuError> {
-        self.send_message("file", &json!({ "file_key": file_key }), false)
-            .await
+        self.send_message(
+            MessageDelivery::Once("file"),
+            &json!({ "file_key": file_key }),
+        )
+        .await
     }
 
     /// PATCH 更新已发送的卡片消息（收尾灰显 / 抢答收尾）。`card` 为完整卡片 JSON。
@@ -716,6 +776,129 @@ mod tests {
         );
         server.await.unwrap();
         assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cli_receipt_diagnostics_omit_free_text_and_identifiers() {
+        for (error, summary) in [
+            (
+                FeishuError::Network("private endpoint".into()),
+                "kind=network",
+            ),
+            (
+                FeishuError::EmptyConfig("private field".into()),
+                "kind=config",
+            ),
+            (
+                FeishuError::bad_response_with_metadata(Some(502), Some("private-request".into())),
+                "kind=bad_response http_status=502",
+            ),
+        ] {
+            assert_eq!(receipt_failure_summary(&error), summary);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cli_receipt_retries_transient_creation_with_the_same_uuid() {
+        let (base_url, requests, server) = mock_server(vec![
+            MockResponse::json(r#"{"code":0,"tenant_access_token":"token","expire":7200}"#),
+            MockResponse::json_error(
+                "400 Bad Request",
+                r#"{"code":230001,"msg":"Internal Error"}"#,
+                vec![("X-Tt-Logid", "private-request")],
+            ),
+            MockResponse::json(r#"{"code":0,"data":{"message_id":"receipt"}}"#),
+        ])
+        .await;
+        let client = FeishuClient::new(&config(&base_url)).unwrap();
+        assert_eq!(client.send_cli_receipt("started").await.unwrap(), "receipt");
+        server.await.unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        let first = json_body(&requests[1]);
+        assert_eq!(first["msg_type"], "text");
+        assert_eq!(first["content"], r#"{"text":"started"}"#);
+        assert!(uuid::Uuid::parse_str(first["uuid"].as_str().unwrap()).is_ok());
+        assert_eq!(first, json_body(&requests[2]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cli_receipt_stops_after_the_second_transient_failure() {
+        let (base_url, requests, server) = mock_server(vec![
+            MockResponse::json(r#"{"code":0,"tenant_access_token":"token","expire":7200}"#),
+            MockResponse::json_error("502 Bad Gateway", "invalid response", vec![]),
+            MockResponse::json_error(
+                "503 Service Unavailable",
+                r#"{"code":230001,"msg":"private response"}"#,
+                vec![("X-Tt-Logid", "private-request")],
+            ),
+        ])
+        .await;
+        let client = FeishuClient::new(&config(&base_url)).unwrap();
+        let error = client.send_cli_receipt("started").await.unwrap_err();
+        assert_eq!(
+            receipt_failure_summary(&error),
+            "kind=api code=230001 http_status=503"
+        );
+        server.await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(json_body(&requests[1]), json_body(&requests[2]));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cli_receipt_does_not_retry_rate_limits() {
+        let (base_url, requests, server) = mock_server(vec![
+            MockResponse::json(r#"{"code":0,"tenant_access_token":"token","expire":7200}"#),
+            MockResponse::json_error(
+                "429 Too Many Requests",
+                r#"{"code":230020,"msg":"rate limited"}"#,
+                vec![],
+            ),
+        ])
+        .await;
+        let client = FeishuClient::new(&config(&base_url)).unwrap();
+        let error = client.send_cli_receipt("started").await.unwrap_err();
+        assert!(matches!(
+            error,
+            FeishuError::Api {
+                code: Some(230020),
+                ..
+            }
+        ));
+        server.await.unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ordinary_text_keeps_single_attempt_delivery() {
+        let (base_url, requests, server) = mock_server(vec![
+            MockResponse::json(r#"{"code":0,"tenant_access_token":"token","expire":7200}"#),
+            MockResponse::json_error(
+                "503 Service Unavailable",
+                r#"{"code":230001,"msg":"Internal Error"}"#,
+                vec![],
+            ),
+        ])
+        .await;
+        let client = FeishuClient::new(&config(&base_url)).unwrap();
+        let error = client.send_text("queued").await.unwrap_err();
+        assert!(matches!(
+            error,
+            FeishuError::Api {
+                code: Some(230001),
+                ..
+            }
+        ));
+        server.await.unwrap();
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(json_body(&requests[1]).get("uuid").is_none());
     }
 
     #[tokio::test]
