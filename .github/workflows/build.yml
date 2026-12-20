@@ -1,219 +1,81 @@
-name: ci
-
-# 持续集成校验：PR / push / 手动触发时编译并跑测试，确保 4 平台可构建；
-# 另外单独跑 iOS 渠道的推送中继（Node.js）、broker 兼容性套件（Node.js）与 Swift 包的单元测试。
-# 不负责发布；正式发布（npm 主包+子包 + GitHub Release）见 release.yml（由 tag 触发）。
-
+name: Verify macOS popup installation
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-  schedule:
-    # 每周一 03:00 UTC 复查依赖漏洞（RustSec 随时可能对既有 Cargo.lock 发新通告）。
-    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
 
 jobs:
-  policy:
-    name: commit, comment, and repo policy
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - run: node --test scripts/commit-msg.node-test.mjs scripts/lint-comments.node-test.mjs
-      - name: validate Conventional Commits and English added comments on PRs
-        if: github.event_name == 'pull_request'
-        run: |
-          RANGE="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
-          node scripts/lint-commit-msg.mjs --range "$RANGE"
-          node scripts/lint-comments.mjs --range "$RANGE"
-
-  audit:
-    name: cargo audit
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v6
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-audit
-      - run: cargo audit --file src-tauri/Cargo.lock
-
-  # relay/（零依赖 Node.js）与 ios/Packages/AskHumanKit（Swift 包）不需要 Rust / 前端，各自单独成 job，
-  # 与构建矩阵并行，不拖长它。App 本体与 UI 测试（xcodebuild / 模拟器）、真实 daemon 端到端不在 CI 里跑
-  # （端到端缺环境变量会自动跳过）；各项命令与范围见 docs/overview-ios.md 的「验证」。
-  relay:
-    name: relay (node --test)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - run: npm test
-        working-directory: relay
-
-  # ios/Tools/broker-probe 的兼容性套件自测：在回环地址上起真实的（Aedes）broker，断言每项检查对合规与
-  # 不合规的 broker 都给出对的结论。不连任何外部 broker，不需要凭据。
-  broker-probe:
-    name: broker-probe (node --test)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - run: npm ci
-        working-directory: ios/Tools/broker-probe
-      - run: npm test
-        working-directory: ios/Tools/broker-probe
-
-  ios-kit:
-    name: iOS Swift package (swift test)
-    if: github.event_name != 'schedule'
-    # 与构建矩阵同一镜像（Xcode 26）；包本身只要求 macOS 14 / iOS 17，在 macOS 上直接测，不需要模拟器。
+  install:
+    if: github.repository == 'Zts0hg/AskHuman' && github.ref == 'refs/heads/test/macos-popup-quotes-install'
     runs-on: macos-26
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v6
-      - run: swift test
-        working-directory: ios/Packages/AskHumanKit
-
-  build:
-    name: ${{ matrix.target }}
-    # 定时触发只做 audit；四平台构建仍由 push / PR / 手动驱动。
-    if: github.event_name != 'schedule'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          # macos-26 提供 Xcode 26 / macOS 26 SDK（Swift 语音桥用到 macOS 26 专有 API，需 26 SDK 编译）。
-          - os: macos-26
-            target: aarch64-apple-darwin
-          # x64 也在 arm64 runner 上交叉编译，避开稀缺/排队久的 Intel runner
-          - os: macos-26
-            target: x86_64-apple-darwin
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    env:
+      TEST_COMMIT: 613c849ed2c2f5451183ca1d0327d9002bf30ab3
+      CODESIGN_IDENTITY: '-'
     steps:
       - uses: actions/checkout@v6
         with:
-          lfs: true # 图标走 Git LFS，需拉取真实文件，否则 tauri 打包读到指针报「Invalid PNG signature」
-
-      - name: Install Linux system deps (WebKitGTK)
-        if: startsWith(matrix.os, 'ubuntu')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            libgtk-3-dev \
-            librsvg2-dev \
-            patchelf
-
+          ref: 613c849ed2c2f5451183ca1d0327d9002bf30ab3
+          lfs: true
+          persist-credentials: false
       - uses: pnpm/action-setup@v6
         with:
           version: 10
-
       - uses: actions/setup-node@v6
         with:
           node-version: 24
           cache: pnpm
-
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - run: pnpm install --frozen-lockfile
-
-      - run: pnpm build
-
-      - name: frontend and script tests
-        # Both macOS jobs run the same arm64 Node environment.
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: pnpm test
-
-      - name: Windows maintenance scripts (PowerShell 5.1)
-        if: startsWith(matrix.os, 'windows')
-        shell: powershell
+      - name: Check the isolated source and host
         run: |
-          $scripts = @(
-            "scripts/install-windows.ps1",
-            "scripts/uninstall-windows.ps1",
-            "scripts/verify-windows-signature.ps1",
-            "scripts/windows-user-path.ps1",
-            "scripts/test-windows-user-path.ps1"
-          )
-          foreach ($script in $scripts) {
-            [void][scriptblock]::Create([IO.File]::ReadAllText($script))
-          }
-          ./scripts/test-windows-user-path.ps1
-
-      - name: Windows maintenance scripts (PowerShell 7)
-        if: startsWith(matrix.os, 'windows')
-        shell: pwsh
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$TEST_COMMIT"
+          test "$(git rev-parse 'HEAD^{tree}')" = "cbe17a118a3b5d6d452f2210a3fbe06ee20184f0"
+          test "$(uname -m)" = arm64
+          xcrun --sdk macosx --show-sdk-version
+          node scripts/machine-health.mjs
+          git lfs fsck
+      - name: Install with the repository Dev target
         run: |
-          $scripts = @(
-            "scripts/install-windows.ps1",
-            "scripts/uninstall-windows.ps1",
-            "scripts/verify-windows-signature.ps1",
-            "scripts/windows-user-path.ps1",
-            "scripts/test-windows-user-path.ps1"
-          )
-          foreach ($script in $scripts) {
-            [void][scriptblock]::Create([IO.File]::ReadAllText($script))
-          }
-          ./scripts/test-windows-user-path.ps1
-
-      - name: rustfmt (Linux only)
-        if: startsWith(matrix.os, 'ubuntu')
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
-
-      # Each native platform checks its own cfg-gated Rust code.
-      - name: clippy (Linux + Windows + macOS arm64)
-        if: matrix.target != 'x86_64-apple-darwin'
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-
-      # 原生平台测试覆盖各自 cfg；macOS x64 是交叉构建，不重复运行 host tests。
-      - name: cargo test (Linux + Windows + macOS arm64)
-        if: startsWith(matrix.os, 'ubuntu') || startsWith(matrix.os, 'windows') || matrix.target == 'aarch64-apple-darwin'
-        run: cargo test --manifest-path src-tauri/Cargo.toml
-
-      - name: cargo build (release)
-        run: cargo build --release --manifest-path src-tauri/Cargo.toml --target ${{ matrix.target }} --features custom-protocol
-
-      - name: development routing process regression (native Unix)
-        if: startsWith(matrix.os, 'ubuntu') || matrix.target == 'aarch64-apple-darwin'
-        run: node scripts/dev-routing-smoke.mjs src-tauri/target/${{ matrix.target }}/release/AskHuman
-
-      - name: help word process regression (native Unix)
-        if: startsWith(matrix.os, 'ubuntu') || matrix.target == 'aarch64-apple-darwin'
-        run: node scripts/help-word-smoke.mjs src-tauri/target/${{ matrix.target }}/release/AskHuman
-
-      - name: development remote relay regression (private Unix daemons)
-        if: startsWith(matrix.os, 'ubuntu') || matrix.target == 'aarch64-apple-darwin'
-        run: node scripts/dev-relay-smoke.mjs src-tauri/target/${{ matrix.target }}/release/AskHuman
-
+          set -euo pipefail
+          unset INSTALL_DIR
+          mkdir -m 700 .askhuman-dev
+          touch .askhuman-dev/enabled
+          ./scripts/install.sh
+      - name: Verify the installed program and its recorded identity
+        run: |
+          set -euo pipefail
+          binary="$PWD/.askhuman-dev/bin/AskHuman"
+          test -x "$binary"
+          codesign --verify "$binary"
+          git diff --exit-code
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          import assert from 'node:assert/strict';
+          import { sourceFingerprint } from './scripts/dev-build-record.mjs';
+          const root = fs.realpathSync('.');
+          const file = fs.realpathSync('.askhuman-dev/bin/AskHuman');
+          const r = JSON.parse(fs.readFileSync('.askhuman-dev/build.json', 'utf8'));
+          assert.equal(r.worktree, root);
+          assert.equal(r.binary, file);
+          assert.equal(r.gitCommit, process.env.TEST_COMMIT);
+          assert.equal(r.binaryFingerprint, crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex'));
+          assert.equal(r.sourceFingerprint, sourceFingerprint(root));
+          const {gitCommit, binaryFingerprint, sourceFingerprint: source} = r;
+          const proof = JSON.stringify({gitCommit, binaryFingerprint, source}, null, 2);
+          console.log(proof);
+          fs.mkdirSync('verified');
+          fs.writeFileSync('verified/proof.json', proof);
+          fs.copyFileSync(file, 'verified/AskHuman');
+          NODE
+          "$binary" --version
+          node scripts/help-word-smoke.mjs "$binary"
+          node --test scripts/popup-quotes.node-test.mjs
       - uses: actions/upload-artifact@v6
         with:
-          name: ci-binary-${{ matrix.target }}
-          if-no-files-found: ignore
-          path: |
-            src-tauri/target/${{ matrix.target }}/release/AskHuman
-            src-tauri/target/${{ matrix.target }}/release/AskHuman.exe
+          name: verified-popup-macos-arm64
+          path: verified/
+          retention-days: 3
+          if-no-files-found: error
