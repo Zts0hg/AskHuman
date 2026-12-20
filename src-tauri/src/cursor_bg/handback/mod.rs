@@ -16,8 +16,6 @@
 pub(crate) mod classify;
 pub(crate) mod hook;
 pub(crate) mod job;
-#[cfg(target_os = "macos")]
-mod kq;
 #[cfg(all(test, target_os = "macos"))]
 mod lab;
 pub(crate) mod registry;
