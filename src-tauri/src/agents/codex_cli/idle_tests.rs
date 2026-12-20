@@ -70,12 +70,10 @@ fn fixture_with_changes(
         let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
         let mut input = Value::Null;
         let mut cursor = Value::Null;
-        let initial = [
-            ("initialize", json!({"userAgent":"codex/0.177.4"})),
-            ("initialized", Value::Null),
-        ];
-        let mut steps = initial.into_iter().chain(steps).peekable();
-        while let Some((method, mut result)) = steps.next() {
+        let mut steps = std::collections::VecDeque::<Step>::from(steps);
+        steps.push_front(("initialized", Value::Null));
+        steps.push_front(("initialize", json!({"userAgent":"codex/0.177.4"})));
+        while let Some((method, mut result)) = steps.pop_front() {
             let frame = ws.next().await.unwrap().unwrap();
             let request: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
             assert_eq!(request["method"], method);
@@ -122,7 +120,7 @@ fn fixture_with_changes(
                 other => panic!("unexpected method {other}"),
             }
             // The next write can precede the start acknowledgement or a stale read.
-            if !input.is_null() && steps.peek().is_some() {
+            if !input.is_null() && !steps.is_empty() {
                 if let Some(tx) = &changes {
                     tx.try_send(()).unwrap();
                 }
