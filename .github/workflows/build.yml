@@ -79,7 +79,10 @@ jobs:
           fs.copyFileSync(file, 'verified/AskHuman');
           NODE
           "$binary" --version
-          node scripts/help-word-smoke.mjs "$binary"
+          # The isolated selector requires the executable to be outside .askhuman-dev.
+          chmod 700 verified/AskHuman
+          cmp "$binary" verified/AskHuman
+          node scripts/help-word-smoke.mjs "$PWD/verified/AskHuman"
           node --test scripts/popup-quotes.node-test.mjs
       - uses: actions/upload-artifact@v6
         with:
