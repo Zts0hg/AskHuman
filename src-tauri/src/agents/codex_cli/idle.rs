@@ -2,7 +2,7 @@
 //! This path never resumes a thread or subscribes to its app-server events.
 
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -17,6 +17,7 @@ pub(crate) enum SubmitOutcome {
     /// Already active at preflight. No input has been sent.
     Working,
     Unavailable,
+    Ambiguous,
     Unloaded,
     Rejected,
     /// The server may have accepted this input. Never dispatch it again.
@@ -75,31 +76,85 @@ async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOu
     {
         return Err(SubmitOutcome::Unloaded);
     }
-    if thread["canAcceptDirectInput"] == false {
-        return Err(SubmitOutcome::Rejected);
-    }
     match thread["status"]["type"].as_str() {
-        Some("idle") => Ok(()),
+        Some("idle")
+            if matches!(
+                thread.get("canAcceptDirectInput"),
+                None | Some(Value::Bool(true))
+            ) =>
+        {
+            Ok(())
+        }
         Some("active") => Err(SubmitOutcome::Working),
         Some("notLoaded") => Err(SubmitOutcome::Unloaded),
         _ => Err(SubmitOutcome::Rejected),
     }
 }
 
-pub(crate) async fn available_idle(home: &Path, sessions: &[String]) -> HashSet<String> {
+/// Keep each loaded set on the connection which reported it. A profile
+/// without a socket cannot own a loaded thread. A listed but unreadable
+/// service prevents establishing exclusive ownership across profiles.
+struct Profiles(Vec<(Connection, HashSet<String>)>);
+
+impl Profiles {
+    async fn open(homes: &[PathBuf]) -> Result<Self, SubmitOutcome> {
+        let mut servers = Vec::new();
+        let unavailable = if homes.len() > 1 {
+            SubmitOutcome::Ambiguous
+        } else {
+            SubmitOutcome::Unavailable
+        };
+        for home in homes {
+            if !home.is_absolute() {
+                return Err(unavailable);
+            }
+            if !Connection::socket(home)
+                .try_exists()
+                .map_err(|_| unavailable)?
+            {
+                continue;
+            }
+            let mut server = connect(home).await.map_err(|_| unavailable)?;
+            let ids = loaded(&mut server).await.map_err(|_| unavailable)?;
+            servers.push((server, ids));
+        }
+        if servers.is_empty() {
+            return Err(SubmitOutcome::Unavailable);
+        }
+        Ok(Self(servers))
+    }
+
+    fn owner(&self, sid: &str) -> Result<usize, SubmitOutcome> {
+        let mut matches = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, ids))| ids.contains(sid));
+        let (owner, _) = matches.next().ok_or(SubmitOutcome::Unloaded)?;
+        if matches.next().is_some() {
+            return Err(SubmitOutcome::Ambiguous);
+        }
+        Ok(owner)
+    }
+}
+
+pub(crate) async fn available_idle(homes: &[PathBuf], sessions: &[String]) -> HashSet<String> {
     let mut idle = HashSet::new();
     if sessions.is_empty() {
         return idle;
     }
-    let Ok(mut server) = connect(home).await else {
+    let Ok(mut profiles) = Profiles::open(homes).await else {
         return idle;
     };
-    let Ok(mut candidates) = loaded(&mut server).await else {
-        return idle;
-    };
+    let mut seen = HashSet::new();
     for sid in sessions {
-        if candidates.remove(sid) && require_idle(&mut server, sid).await.is_ok() {
-            idle.insert(sid.clone());
+        if !seen.insert(sid) {
+            continue;
+        }
+        if let Ok(owner) = profiles.owner(sid) {
+            if preflight(&mut profiles.0[owner].0, sid).await.is_ok() {
+                idle.insert(sid.clone());
+            }
         }
     }
     idle
@@ -126,9 +181,6 @@ async fn latest_turn(server: &mut Connection, sid: &str, view: &str) -> Option<V
 }
 
 async fn preflight(server: &mut Connection, sid: &str) -> Result<String, SubmitOutcome> {
-    if !loaded(server).await?.contains(sid) {
-        return Err(SubmitOutcome::Unloaded);
-    }
     require_idle(server, sid).await?;
     let previous = latest_turn(server, sid, "notLoaded")
         .await
@@ -177,7 +229,7 @@ impl Confirmation {
 }
 
 pub(crate) async fn submit_idle(
-    home: &Path,
+    homes: &[PathBuf],
     sid: &str,
     body: &str,
     still_allowed: impl FnOnce() -> bool,
@@ -185,7 +237,10 @@ pub(crate) async fn submit_idle(
     if sid.is_empty() || body.trim().is_empty() {
         return Err(SubmitOutcome::Rejected);
     }
-    let mut server = connect(home).await?;
+    let mut profiles = Profiles::open(homes).await?;
+    let index = profiles.owner(sid)?;
+    let (mut server, _) = profiles.0.swap_remove(index);
+    drop(profiles);
     let previous = preflight(&mut server, sid).await?;
     let input_id = uuid::Uuid::new_v4().to_string();
     let params = json!({
@@ -245,32 +300,41 @@ async fn confirm_input(
             }
             tokio::time::sleep_until(next).await;
         }
-        let Some(turn) = history.latest().await else {
+        let Some(outcome) = history
+            .latest()
+            .await
+            .and_then(|turn| classify_input(&turn, turn_id, input_id))
+        else {
             return SubmitOutcome::Unknown;
         };
-        if turn["id"] == turn_id && turn["itemsView"] == "full" {
-            let outcome = classify_input(&turn, input_id);
-            if outcome != SubmitOutcome::Unknown {
-                return outcome;
-            }
+        if outcome != SubmitOutcome::Unknown {
+            return outcome;
         }
     }
     SubmitOutcome::Unknown
 }
 
-fn classify_input(turn: &Value, input_id: &str) -> SubmitOutcome {
-    let Some(items) = turn["items"].as_array() else {
-        return SubmitOutcome::Unknown;
+/// Invalid evidence ends confirmation with None. A valid snapshot that does
+/// not yet identify the input returns Some(Unknown) and permits another read.
+fn classify_input(turn: &Value, turn_id: &str, input_id: &str) -> Option<SubmitOutcome> {
+    let id = turn["id"].as_str().filter(|s| !s.trim().is_empty())?;
+    let full = match turn["itemsView"].as_str()? {
+        "full" => true,
+        "summary" | "notLoaded" => false,
+        _ => return None,
     };
     let mut position = SubmitOutcome::Started;
     let mut outcome = None;
-    for item in items {
-        let Some(kind) = item["type"].as_str() else {
-            return SubmitOutcome::Unknown;
-        };
+    for item in turn["items"].as_array()? {
+        let kind = item["type"].as_str().filter(|s| !s.trim().is_empty())?;
         if kind == "userMessage" {
-            if item["clientId"] == input_id && outcome.replace(position).is_some() {
-                return SubmitOutcome::Unknown;
+            let client_id = match &item["clientId"] {
+                Value::Null => None,
+                Value::String(value) => Some(value.as_str()),
+                _ => return None,
+            };
+            if client_id == Some(input_id) && outcome.replace(position).is_some() {
+                return None;
             }
             position = SubmitOutcome::Interjected;
         } else if position == SubmitOutcome::Started {
@@ -279,9 +343,14 @@ fn classify_input(turn: &Value, input_id: &str) -> SubmitOutcome {
             position = SubmitOutcome::Unknown;
         }
     }
-    outcome.unwrap_or(SubmitOutcome::Unknown)
+    if id != turn_id || !full {
+        return Some(SubmitOutcome::Unknown);
+    }
+    Some(outcome.unwrap_or(SubmitOutcome::Unknown))
 }
 
 #[cfg(test)]
 #[path = "idle_tests.rs"]
 mod tests;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use tests::idle_target_fixture;

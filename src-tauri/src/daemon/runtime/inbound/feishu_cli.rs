@@ -6,118 +6,149 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-fn select_home(prepared: Option<PathBuf>, required: bool) -> Option<PathBuf> {
-    prepared.or_else(|| (!required).then(crate::paths::codex_dir))
-}
-
 fn profile_roots(
     prepared: Option<PathBuf>,
-    _dev: bool,
-    required: bool,
-    _extra: impl FnOnce() -> Vec<PathBuf>,
+    dev: bool,
+    extra: impl FnOnce() -> Vec<PathBuf>,
 ) -> Vec<PathBuf> {
-    select_home(prepared, required).into_iter().collect()
+    if dev {
+        return prepared.into_iter().collect();
+    }
+    let mut roots = vec![crate::paths::codex_dir()];
+    for root in extra() {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
 }
 
-fn home_for(sid: &str) -> Option<PathBuf> {
-    let profile = session::for_native(AgentKind::Codex, sid);
+fn homes_for(sid: &str) -> Vec<PathBuf> {
+    let prepared = session::for_native(AgentKind::Codex, sid)
+        .filter(|p| p.prepared && p.kind == AgentKind::Codex)
+        .map(|p| p.directory);
     profile_roots(
-        profile
-            .filter(|profile| profile.prepared)
-            .map(|p| p.directory),
+        prepared,
         crate::dev_instance::is_dev_instance_context(),
-        session::requires_test_profile(),
         || crate::integrations::agent_profiles::enabled_roots(AgentKind::Codex),
     )
-    .into_iter()
-    .next()
 }
 
 fn is_cli(record: &Value) -> bool {
-    cli_target(record, crate::codex_desktop::queue_send_available)
+    record["kind"] == "codex" && !crate::codex_desktop::is_desktop_session(record)
 }
 
-fn cli_target(record: &Value, _desktop_queue: impl FnOnce(&str) -> bool) -> bool {
-    record["kind"] == "codex" && !crate::codex_desktop::is_desktop_session(record)
+// Queue-only Desktop installations may not have supplied a display marker.
+fn cli_target(record: &Value, desktop_queue: impl FnOnce(&str) -> bool) -> bool {
+    is_cli(record) && !record["sessionId"].as_str().is_some_and(desktop_queue)
 }
 
 fn eligible(record: &Value) -> bool {
     is_cli(record)
-        && matches!(record["state"].as_str(), Some("idle" | "ended"))
+        && matches!(record["state"].as_str(), Some("idle" | "ended" | "working"))
         && record["waitingRequestId"]
             .as_str()
             .is_none_or(str::is_empty)
 }
 
-fn target(state: &ServerState, seq: u64) -> Option<Value> {
-    crate::autochannel::find_by_seq(&state.agents.snapshot(), seq)
-        .cloned()
-        .or_else(|| {
-            state
-                .agents
-                .retired_codex_cli()
-                .into_iter()
-                .find(|r| r["seq"] == seq)
-        })
+fn waiting(state: &ServerState, sid: &str) -> bool {
+    state.registry.waiting_for_session(sid) || state.agent_controls.pending(AgentKind::Codex, sid)
 }
 
-/// Restore only verified entries to this view. Never modify the registry or put
-/// the extra entries into another channel's automatic message selection.
+fn target(state: &ServerState, seq: u64) -> Option<Value> {
+    let (snapshot, retired) = state.agents.feishu_snapshot();
+    crate::autochannel::find_by_seq(&snapshot, seq)
+        .cloned()
+        .or_else(|| retired.into_iter().find(|r| r["seq"] == seq))
+}
+
+/// Only the status view changes. A registration revived in the ordinary list
+/// takes precedence over a stale match from the retired set.
 fn project(mut snapshot: Value, retired: Vec<Value>, available: &HashSet<String>) -> Value {
     let Some(records) = snapshot.as_array_mut() else {
         return snapshot;
     };
-    for mut candidate in retired {
-        let Some(sid) = candidate["sessionId"].as_str() else {
+    let mut missing: HashMap<_, _> = retired
+        .iter()
+        .filter_map(|r| {
+            let sid = r["sessionId"].as_str()?;
+            available.contains(sid).then_some((sid, r))
+        })
+        .collect();
+    for row in records.iter_mut().filter(|r| is_cli(r)) {
+        let Some(sid) = row["sessionId"].as_str() else {
             continue;
         };
-        if !available.contains(sid) {
-            continue;
-        }
-        if let Some(current) = records
-            .iter_mut()
-            .find(|r| r["kind"] == "codex" && r["sessionId"] == sid)
-        {
-            if current["state"] == "ended"
-                && eligible(current)
-                && current["seq"] == candidate["seq"]
-            {
-                current["state"] = "idle".into();
+        let candidate = missing.remove(sid);
+        if eligible(row)
+            && match row["state"].as_str() {
+                Some("working") => candidate.is_none() && available.contains(sid),
+                Some("ended") => candidate.is_some_and(|r| row["seq"] == r["seq"]),
+                _ => false,
             }
-        } else {
-            candidate["state"] = "idle".into();
-            records.push(candidate);
+        {
+            row["state"] = "idle".into();
         }
+    }
+    for mut row in retired
+        .iter()
+        .filter(|r| {
+            r["sessionId"]
+                .as_str()
+                .is_some_and(|sid| missing.contains_key(sid))
+        })
+        .cloned()
+    {
+        row["state"] = "idle".into();
+        records.push(row);
     }
     snapshot
 }
 
 pub(super) async fn status(state: &ServerState) -> Value {
-    status_with(state, |state, retired| lookup(state, retired)).await
+    status_with(state, lookup).await
 }
 
-async fn status_with<'a, F: std::future::Future<Output = HashSet<String>>>(
-    state: &'a ServerState,
-    lookup: impl FnOnce(&'a ServerState, Vec<Value>) -> F,
+type Candidates = HashMap<Vec<PathBuf>, Vec<String>>;
+
+async fn status_with<F: std::future::Future<Output = HashSet<String>>>(
+    state: &ServerState,
+    lookup: impl FnOnce(Candidates) -> F,
 ) -> Value {
-    let retired = state.agents.retired_codex_cli();
-    let available = lookup(state, retired.clone()).await;
-    project(state.agents.snapshot(), retired, &available)
-}
-
-async fn lookup(_state: &ServerState, retired: Vec<Value>) -> HashSet<String> {
-    let mut profiles: HashMap<PathBuf, Vec<String>> = HashMap::new();
-    for r in &retired {
-        let Some(sid) = r["sessionId"].as_str() else {
+    let (snapshot, retired) = state.agents.feishu_snapshot();
+    let working = snapshot
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| r["state"] == "working" && eligible(r));
+    let mut groups = Candidates::new();
+    // System profiles are common to every entry. Dev bindings are per session.
+    let system = std::cell::OnceCell::new();
+    let isolated = crate::dev_instance::is_dev_instance_context();
+    for row in retired.iter().chain(working) {
+        let Some(sid) = row["sessionId"].as_str() else {
             continue;
         };
-        if let Some(home) = home_for(sid) {
-            profiles.entry(home).or_default().push(sid.to_owned());
+        if waiting(state, sid) {
+            continue;
+        }
+        let homes = if isolated {
+            homes_for(sid)
+        } else {
+            system.get_or_init(|| homes_for(sid)).clone()
+        };
+        if !homes.is_empty() {
+            groups.entry(homes).or_default().push(sid.to_owned());
         }
     }
+    let available = lookup(groups).await;
+    project(snapshot, retired, &available)
+}
+
+async fn lookup(groups: Candidates) -> HashSet<String> {
     let mut available = HashSet::new();
-    for (home, ids) in profiles {
-        available.extend(codex_cli::available_idle(&home, &ids).await);
+    for (homes, ids) in groups {
+        available.extend(codex_cli::available_idle(&homes, &ids).await);
     }
     available
 }
@@ -177,6 +208,18 @@ pub(super) async fn dispatch(
     lang: Lang,
     claims: &Path,
 ) -> Handled {
+    dispatch_in(state, config, event, seq, body, lang, (claims, homes_for)).await
+}
+
+async fn dispatch_in(
+    state: &Arc<ServerState>,
+    config: &AppConfig,
+    event: &Value,
+    seq: u64,
+    body: &str,
+    lang: Lang,
+    (claims, profiles): (&Path, impl Fn(&str) -> Vec<PathBuf>),
+) -> Handled {
     let still_authorized = || {
         let current = state.config_snapshot();
         current.channels.feishu.app_id == config.channels.feishu.app_id
@@ -187,25 +230,8 @@ pub(super) async fn dispatch(
     }
     let bot = &config.channels.feishu;
     let id = event["message"]["message_id"].as_str().unwrap_or_default();
-    // A daemon restart may have assigned this number to an unrelated agent.
-    if !id.is_empty() && marker(claims, bot.app_id.trim(), bot.open_id.trim(), id).exists() {
-        return Handled::Silent;
-    }
-    let Some(record) = target(state, seq) else {
-        let reason = crate::i18n::tr(lang, "autoChannel.statusDetailNotFound")
-            .replace("{id}", &seq.to_string())
-            .replace("{p}", "/");
-        return Handled::Reply(match lang {
-            Lang::Zh => format!("消息未发送。{reason}"),
-            Lang::En => format!("Message not sent. {reason}"),
-        });
-    };
-    if !is_cli(&record) {
-        return Handled::Other;
-    }
-    let Some(sid) = record["sessionId"].as_str().filter(|s| !s.is_empty()) else {
-        return Handled::Reply(receipt(SubmitOutcome::Rejected, lang));
-    };
+    // Even a failed lookup or a different agent must not allow the same
+    // event to acquire a new meaning after a number is assigned again.
     match claim(claims, bot.app_id.trim(), bot.open_id.trim(), id) {
         Ok(true) => {}
         Ok(false) => return Handled::Silent,
@@ -217,29 +243,49 @@ pub(super) async fn dispatch(
         }
     }
 
+    let Some(record) = target(state, seq) else {
+        let reason = crate::i18n::tr(lang, "autoChannel.statusDetailNotFound")
+            .replace("{id}", &seq.to_string())
+            .replace("{p}", "/");
+        return Handled::Reply(match lang {
+            Lang::Zh => format!("消息未发送。{reason}"),
+            Lang::En => format!("Message not sent. {reason}"),
+        });
+    };
+    if !cli_target(&record, crate::codex_desktop::queue_send_available) {
+        return Handled::Other;
+    }
+    let Some(sid) = record["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+        return Handled::Reply(receipt(SubmitOutcome::Rejected, lang));
+    };
+
     let working = || {
         if !still_authorized() {
             return Handled::Silent;
         }
         Handled::Reply(deliver_msg(state, "feishu", sid, body, lang).unwrap_or_else(|s| s))
     };
-    if record["state"] == "working" {
-        return working();
+    let was_working = record["state"] == "working";
+    if !eligible(&record) || waiting(state, sid) {
+        return if was_working {
+            working()
+        } else {
+            Handled::Idle(SubmitOutcome::Rejected)
+        };
     }
-    let Some(home) = home_for(sid) else {
-        return Handled::Idle(SubmitOutcome::Unavailable);
-    };
+    let homes = profiles(sid);
     let can_start = || {
-        !state.registry.waiting_for_session(sid)
-            && !state.agent_controls.pending(AgentKind::Codex, sid)
-            && target(state, seq).is_some_and(|r| r["sessionId"] == sid && eligible(&r))
-            && home_for(sid).as_ref() == Some(&home)
+        !waiting(state, sid)
+            && target(state, seq).is_some_and(|r| {
+                r["sessionId"] == sid
+                    && (was_working || r["state"] != "working")
+                    && eligible(&r)
+                    && cli_target(&r, crate::codex_desktop::queue_send_available)
+            })
+            && profiles(sid) == homes
             && still_authorized()
     };
-    if !can_start() {
-        return Handled::Idle(SubmitOutcome::Rejected);
-    }
-    let result = match codex_cli::submit_idle(&home, sid, body, can_start).await {
+    let result = match codex_cli::submit_idle(&homes, sid, body, can_start).await {
         Ok(pending) => {
             // Keep submission ordered, but leave the listener free for other commands.
             // Finish the provisional send before delivering the verified result.
@@ -253,7 +299,11 @@ pub(super) async fn dispatch(
         }
         Err(outcome) => outcome,
     };
-    if matches!(result, SubmitOutcome::Working | SubmitOutcome::Rejected)
+    // A working registration needs positive proof of an idle, completed
+    // turn before it can leave the interjection path. Never fall back after
+    // submission or when multiple services could own the target.
+    if (result == SubmitOutcome::Working
+        || (was_working && matches!(result, SubmitOutcome::Unavailable | SubmitOutcome::Unloaded)))
         && target(state, seq)
             .is_some_and(|r| is_cli(&r) && r["sessionId"] == sid && r["state"] == "working")
     {
@@ -315,6 +365,7 @@ fn receipt(outcome: SubmitOutcome, lang: Lang) -> String {
         SubmitOutcome::Interjected => ("原会话已有新一轮对话，消息已作为插话送达。", "Your message was delivered as an interjection to the turn already in progress."),
         SubmitOutcome::Unknown => ("无法确认消息是否已送达。再次发送前，请先查看原 Codex CLI 会话。", "Delivery could not be confirmed. Check the original Codex CLI conversation before sending again."),
         SubmitOutcome::Unavailable => ("消息未发送，无法连接原 Codex CLI 服务或查询会话。", "Message not sent. The original Codex CLI service could not be reached or queried."),
+        SubmitOutcome::Ambiguous => ("消息未发送，无法唯一确定原 Codex CLI 会话所在的服务。", "Message not sent. Could not determine which service owns the original Codex CLI session."),
         SubmitOutcome::Unloaded => ("消息未发送，原 Codex CLI 会话未加载或不可用。", "Message not sent. The original Codex CLI conversation is unloaded or unavailable."),
         SubmitOutcome::Working | SubmitOutcome::Rejected => ("消息未发送，原 Codex CLI 会话当前无法开启新一轮对话。", "Message not sent. The original Codex CLI conversation cannot start a turn right now."),
     };
@@ -331,6 +382,56 @@ mod tests {
     use crate::agents::interject::{PollOutcome, WaitOutcome};
     use crate::autochannel::{classify, find_by_seq, Command, Parsed};
     use serde_json::json;
+
+    // No inbound test may connect to the operator's Codex server.
+    async fn dispatch(
+        state: &Arc<ServerState>,
+        config: &AppConfig,
+        event: &Value,
+        seq: u64,
+        body: &str,
+        lang: Lang,
+        claims: &Path,
+    ) -> Handled {
+        dispatch_in(
+            state,
+            config,
+            event,
+            seq,
+            body,
+            lang,
+            (claims, |_: &str| Vec::new()),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_stale_working_registration_reaches_the_live_idle_thread_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid, body) = codex_cli::idle_target_fixture();
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let profiles = |_: &str| vec![home.path().to_owned()];
+        let ev = event("stale");
+        for _ in 0..2 {
+            let result = dispatch_in(
+                &state,
+                &config,
+                &ev,
+                1,
+                body,
+                Lang::En,
+                (dir.path(), profiles),
+            )
+            .await;
+            assert!(matches!(result, Handled::Silent));
+        }
+        assert_eq!(state.interject.pending_count(sid), 0);
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn an_unassigned_number_cannot_be_reinterpreted_after_registration() {
@@ -374,14 +475,14 @@ mod tests {
 
     #[test]
     fn legacy_dev_without_a_binding_cannot_use_the_default_home() {
-        assert!(profile_roots(None, true, false, || vec!["daily".into()]).is_empty());
+        assert!(profile_roots(None, true, || vec!["daily".into()]).is_empty());
     }
 
     #[test]
     fn system_includes_enabled_extra_profiles_and_removes_duplicates() {
         let daily = crate::paths::codex_dir();
         let extra = daily.join("extra");
-        let homes = profile_roots(None, false, false, || {
+        let homes = profile_roots(None, false, || {
             vec![extra.clone(), daily.clone(), extra.clone()]
         });
         assert_eq!(homes, vec![daily, extra]);
@@ -423,7 +524,7 @@ mod tests {
             None,
             now_secs() - 7200,
         );
-        let result = status_with(&state, |_, _| async {
+        let result = status_with(&state, |_| async {
             assert!(state.agents.ttl_sweep());
             HashSet::new()
         })
@@ -477,12 +578,12 @@ mod tests {
 
     #[test]
     fn no_profile_fallback_for_a_dev_session() {
-        assert_eq!(select_home(None, true), None);
+        let extra = || -> Vec<PathBuf> { panic!("a test profile must not read any System roots") };
+        assert!(profile_roots(None, true, extra).is_empty());
         assert_eq!(
-            select_home(Some("isolated".into()), true),
-            Some("isolated".into())
+            profile_roots(Some("isolated".into()), true, extra),
+            [PathBuf::from("isolated")]
         );
-        assert_eq!(select_home(None, false), Some(crate::paths::codex_dir()));
     }
 
     #[test]
@@ -702,6 +803,7 @@ mod tests {
                 Interjected,
                 Unknown,
                 Unavailable,
+                Ambiguous,
                 Unloaded,
                 Working,
                 Rejected,
@@ -717,7 +819,7 @@ mod tests {
     #[test]
     fn receipts_require_proof_and_distinguish_uncertainty() {
         use SubmitOutcome::*;
-        for result in [Unavailable, Unloaded, Working, Rejected] {
+        for result in [Unavailable, Ambiguous, Unloaded, Working, Rejected] {
             assert!(receipt(result, Lang::En).contains("not sent"));
         }
         assert!(receipt(Unknown, Lang::En).contains("before sending again"));

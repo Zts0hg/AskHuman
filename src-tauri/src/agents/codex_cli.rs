@@ -3,6 +3,8 @@
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod idle;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use idle::idle_target_fixture;
 #[cfg(target_os = "macos")]
 pub(crate) use idle::{available_idle, submit_idle, SubmitOutcome};
 
@@ -64,8 +66,12 @@ struct Connection {
 
 #[cfg(unix)]
 impl Connection {
+    fn socket(home: &Path) -> PathBuf {
+        home.join("app-server-control/app-server-control.sock")
+    }
+
     async fn connect(home: &Path, client: &str) -> Result<Self, String> {
-        let socket = home.join("app-server-control/app-server-control.sock");
+        let socket = Self::socket(home);
         if !socket.exists() {
             return Err("Codex CLI shared server is unavailable".into());
         }

@@ -127,6 +127,18 @@ fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
     (home, handle)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn idle_target_fixture() -> (TempDir, JoinHandle<()>, &'static str, &'static str) {
+    let (dir, server) = fixture(vec![
+        loaded(),
+        metadata(),
+        previous(),
+        submitted(),
+        history(json!([ours()])),
+    ]);
+    (dir, server, SID, BODY)
+}
+
 fn turn(items: Value) -> Value {
     history(items).1["data"][0].take()
 }
@@ -165,8 +177,10 @@ async fn replay(turns: Vec<Value>, delay_first: Duration) -> (SubmitOutcome, Vec
 async fn only_reads_are_repeated_on_the_approved_schedule() {
     for last in [false, true] {
         let mut turns = vec![turn(json!([])); 10];
-        turns[0] = previous().1["data"][0].take();
+        turns[0]["id"] = json!("previous");
+        turns[0]["status"] = json!("completed");
         turns[1] = turn(json!([{"type":"userMessage","clientId":"unrelated"}]));
+        turns[2] = turn(json!([{"type":"userMessage","clientId":null}]));
         if last {
             turns[9] = turn(json!([ours()]));
         }
@@ -219,6 +233,55 @@ async fn duplicate_client_ids_stop_confirmation_immediately() {
     assert_invalid_history_stops_confirmation(turn(json!([ours(), ours()]))).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn malformed_turn_fields_or_items_invalidate_the_entire_read() {
+    for (field, value) in [
+        ("id", json!("")),
+        ("id", json!(42)),
+        ("itemsView", Value::Null),
+        ("itemsView", json!("invalid")),
+        ("items", Value::Null),
+    ] {
+        let mut invalid = turn(json!([ours()]));
+        invalid[field] = value;
+        assert_invalid_history_stops_confirmation(invalid).await;
+    }
+    for invalid in [
+        Value::Null,
+        json!({}),
+        json!({"type":""}),
+        json!({"type":"userMessage","clientId":42}),
+    ] {
+        assert_invalid_history_stops_confirmation(turn(json!([ours(), invalid]))).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn malformed_history_stops_even_after_a_valid_pending_read() {
+    let (outcome, times) = replay(
+        vec![turn(json!([])), turn(json!([null])), turn(json!([ours()]))],
+        Duration::ZERO,
+    )
+    .await;
+    assert_eq!(outcome, SubmitOutcome::Unknown);
+    assert_eq!(times, [0, 250]);
+}
+
+#[tokio::test]
+async fn duplicate_input_ends_the_exchange_without_another_read_or_submission() {
+    check(
+        vec![
+            loaded(),
+            metadata(),
+            previous(),
+            submitted(),
+            history(json!([ours(), ours()])),
+        ],
+        SubmitOutcome::Unknown,
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_late_input_needs_one_submission_and_only_reads_after_acknowledgment() {
     let (home, server) = fixture(vec![
@@ -229,7 +292,9 @@ async fn a_late_input_needs_one_submission_and_only_reads_after_acknowledgment()
         history(json!([])),
         history(json!([ours()])),
     ]);
-    let pending = submit_idle(home.path(), SID, BODY, || true).await.unwrap();
+    let pending = submit_idle(&[home.path().to_owned()], SID, BODY, || true)
+        .await
+        .unwrap();
     let result = pending.confirm().await;
     server.await.unwrap();
     assert_eq!(result, SubmitOutcome::Started);
@@ -238,7 +303,7 @@ async fn a_late_input_needs_one_submission_and_only_reads_after_acknowledgment()
 async fn check(steps: Vec<Step>, expected: SubmitOutcome) {
     let accepted = steps.contains(&submitted());
     let (dir, server) = fixture(steps);
-    let result = submit_idle(dir.path(), SID, BODY, || true).await;
+    let result = submit_idle(&[dir.path().to_owned()], SID, BODY, || true).await;
     assert_eq!(result.is_ok(), accepted);
     let outcome = match result {
         Ok(pending) => pending.confirm().await,
@@ -246,6 +311,66 @@ async fn check(steps: Vec<Step>, expected: SubmitOutcome) {
     };
     server.await.unwrap();
     assert_eq!(outcome, expected);
+}
+
+#[tokio::test]
+async fn an_enabled_extra_home_can_be_the_only_owner_for_list_and_send() {
+    let other = || fixture(vec![("thread/loaded/list", json!({"data":["another"]}))]);
+    let (daily, primary) = other();
+    let (extra, secondary) = fixture(vec![loaded(), metadata(), previous()]);
+    let homes = [daily.path().to_owned(), extra.path().to_owned()];
+    assert_eq!(
+        available_idle(&homes, &[SID.to_owned()]).await,
+        HashSet::from([SID.to_owned()])
+    );
+    primary.await.unwrap();
+    secondary.await.unwrap();
+
+    let (daily, primary) = other();
+    let (extra, secondary) = fixture(vec![
+        loaded(),
+        metadata(),
+        previous(),
+        submitted(),
+        history(json!([ours()])),
+    ]);
+    let homes = [daily.path().to_owned(), extra.path().to_owned()];
+    let accepted = submit_idle(&homes, SID, BODY, || true).await.unwrap();
+    assert_eq!(accepted.confirm().await, SubmitOutcome::Started);
+    primary.await.unwrap();
+    secondary.await.unwrap();
+}
+
+#[tokio::test]
+async fn duplicate_loaded_ids_or_an_unreadable_service_prevent_a_start() {
+    for list in [true, false] {
+        for second in [loaded(), ("thread/loaded/list", json!({"data":null}))] {
+            let (daily, primary) = fixture(vec![loaded()]);
+            let (extra, secondary) = fixture(vec![second]);
+            let homes = [daily.path().to_owned(), extra.path().to_owned()];
+            if list {
+                assert!(available_idle(&homes, &[SID.to_owned()]).await.is_empty());
+            } else {
+                assert!(matches!(
+                    submit_idle(&homes, SID, BODY, || true).await,
+                    Err(SubmitOutcome::Ambiguous)
+                ));
+            }
+            primary.await.unwrap();
+            secondary.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_live_turn_overrides_an_idle_metadata_snapshot_in_status() {
+    let mut active = previous();
+    active.1["data"][0]["status"] = json!("inProgress");
+    let (home, server) = fixture(vec![loaded(), metadata(), active]);
+    assert!(available_idle(&[home.path().to_owned()], &[SID.to_owned()])
+        .await
+        .is_empty());
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -257,10 +382,11 @@ async fn status_pages_once_and_requires_no_terminal_or_process() {
         ),
         loaded(),
         metadata(),
+        previous(),
     ]);
     let ids = [SID.to_owned(), "unloaded".to_owned(), SID.to_owned()];
     assert_eq!(
-        available_idle(dir.path(), &ids).await,
+        available_idle(&[dir.path().to_owned()], &ids).await,
         HashSet::from([SID.to_owned()])
     );
     server.await.unwrap();
@@ -300,7 +426,7 @@ async fn a_single_text_input_starts_a_new_turn_or_joins_the_local_turn() {
 async fn stale_or_ineligible_threads_are_never_submitted() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     assert!(matches!(
-        submit_idle(dir.path(), SID, BODY, || true).await,
+        submit_idle(&[dir.path().to_owned()], SID, BODY, || true).await,
         Err(SubmitOutcome::Unavailable)
     ));
     check(
@@ -320,9 +446,11 @@ async fn stale_or_ineligible_threads_are_never_submitted() {
         target.1["thread"][field] = value;
         check(vec![loaded(), target], SubmitOutcome::Unloaded).await;
     }
-    let mut denied = metadata();
-    denied.1["thread"]["canAcceptDirectInput"] = json!(false);
-    check(vec![loaded(), denied], SubmitOutcome::Rejected).await;
+    for input in [json!(false), json!("true"), Value::Null] {
+        let mut denied = metadata();
+        denied.1["thread"]["canAcceptDirectInput"] = input;
+        check(vec![loaded(), denied], SubmitOutcome::Rejected).await;
+    }
     let mut running = previous();
     running.1["data"][0]["status"] = json!("inProgress");
     check(vec![loaded(), metadata(), running], SubmitOutcome::Working).await;
@@ -337,7 +465,7 @@ async fn stale_or_ineligible_threads_are_never_submitted() {
     }
     let (home, server) = fixture(vec![loaded(), metadata(), previous()]);
     assert!(matches!(
-        submit_idle(home.path(), SID, BODY, || false).await,
+        submit_idle(&[home.path().to_owned()], SID, BODY, || false).await,
         Err(SubmitOutcome::Rejected)
     ));
     server.await.unwrap();

@@ -18,11 +18,67 @@ pub(super) async fn status_snapshot(state: &ServerState, channel: &str) -> serde
 }
 
 fn status_pages(
-    _channel_id: &str,
+    channel_id: &str,
     title: String,
     options: Vec<crate::select::SelectOption>,
 ) -> Vec<(String, Vec<crate::select::SelectOption>)> {
-    vec![(title, options)]
+    use crate::select::SELECT_MAX_OPTIONS;
+    if !cfg!(target_os = "macos") || channel_id != "feishu" || options.len() <= SELECT_MAX_OPTIONS {
+        return vec![(title, options)];
+    }
+
+    // Split the final working-first order before the shared picker truncates its view.
+    let total = options.len().div_ceil(SELECT_MAX_OPTIONS);
+    let mut options = options.into_iter();
+    (1..=total)
+        .map(|page| {
+            let rows = options.by_ref().take(SELECT_MAX_OPTIONS).collect();
+            (format!("{title} ({page}/{total})"), rows)
+        })
+        .collect()
+}
+
+async fn send_status_list(
+    state: &Arc<ServerState>,
+    channel_id: &str,
+    config: &AppConfig,
+    snapshot: &serde_json::Value,
+    lang: Lang,
+) {
+    let options = crate::select::agent_options(snapshot, &Default::default(), now_secs(), lang);
+    let pages = status_pages(channel_id, crate::select::title_status(lang), options);
+    let paginated = pages.len() > 1;
+    for (title, options) in pages {
+        // Each picker owns its button indices. Keep only the stable snapshot numbers for fallback.
+        let numbers = paginated.then(|| options.iter().filter_map(|o| o.seq).collect::<Vec<_>>());
+        if send_agent_picker(
+            state,
+            channel_id,
+            config,
+            PickerKind::Status,
+            title.clone(),
+            options,
+            None,
+            lang,
+        )
+        .await
+        {
+            continue;
+        }
+
+        let text = if let Some(numbers) = numbers {
+            let records = numbers
+                .into_iter()
+                .filter_map(|seq| crate::autochannel::find_by_seq(snapshot, seq))
+                .cloned()
+                .collect();
+            let body = crate::autochannel::status_text(&serde_json::Value::Array(records), lang);
+            format!("{title}\n\n{body}")
+        } else {
+            crate::autochannel::status_text(snapshot, lang)
+        };
+        let _ = reply_channel_text(channel_id, config, &text).await;
+    }
 }
 
 // ===== IM 入站消费（命令 /here、/status…）/ 活跃槽 / 补推在途 =====
@@ -1860,35 +1916,7 @@ pub(super) async fn handle_inbound(
                         )
                         .await;
                     }
-                    let opts = crate::select::agent_options(
-                        &snapshot,
-                        &std::collections::HashSet::new(),
-                        now_secs(),
-                        lang,
-                    );
-                    for (title, options) in
-                        status_pages(channel_id, crate::select::title_status(lang), opts)
-                    {
-                        let sent = send_agent_picker(
-                            state,
-                            channel_id,
-                            &config,
-                            PickerKind::Status,
-                            title,
-                            options,
-                            None,
-                            lang,
-                        )
-                        .await;
-                        if !sent {
-                            let _ = reply_channel_text(
-                                channel_id,
-                                &config,
-                                &crate::autochannel::status_text(&snapshot, lang),
-                            )
-                            .await;
-                        }
-                    }
+                    send_status_list(state, channel_id, &config, &snapshot, lang).await;
                 }
             }
         }
@@ -3008,22 +3036,57 @@ pub(super) fn fs_text_and_sender(event: &serde_json::Value) -> Option<(String, S
 #[cfg(test)]
 mod status_page_tests {
     use super::*;
-    use crate::select::{agent_options, build_view, title_status, SelectAction};
+    use crate::select::{agent_options, title_status};
+    use serde_json::{json, Value};
 
-    #[test]
-    fn feishu_status_pages_preserve_every_option_in_display_order() {
-        let lang = Lang::En;
-        let snapshot = serde_json::Value::Array(
-            (1..=41)
+    fn snapshot(count: i32) -> Value {
+        Value::Array(
+            (1..=count)
                 .map(|seq| {
-                    serde_json::json!({
+                    json!({
                         "sessionId": format!("session-{seq}"),
                         "seq": seq,
                         "state": if seq % 2 == 0 { "working" } else { "idle" },
                     })
                 })
                 .collect(),
-        );
+        )
+    }
+
+    #[test]
+    fn status_pages_leave_empty_single_page_and_other_channels_unchanged() {
+        let lang = Lang::Zh;
+        let title = title_status(lang);
+        for (channel, count) in [
+            ("feishu", 0),
+            ("feishu", 1),
+            ("feishu", 20),
+            ("dingding", 41),
+            ("telegram", 41),
+        ] {
+            let options = agent_options(&snapshot(count), &Default::default(), 0, lang);
+            assert_eq!(
+                status_pages(channel, title.clone(), options.clone()),
+                vec![(title.clone(), options)]
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let options = agent_options(&snapshot(41), &Default::default(), 0, lang);
+            assert_eq!(
+                status_pages("feishu", title.clone(), options.clone()),
+                vec![(title, options)]
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn feishu_status_pages_preserve_every_option_in_display_order() {
+        use crate::select::{build_view, SelectAction};
+
+        let lang = Lang::En;
+        let snapshot = snapshot(41);
         let options = agent_options(&snapshot, &Default::default(), 0, lang);
         let title = title_status(lang);
         let views: Vec<_> = status_pages("feishu", title.clone(), options.clone())
@@ -3038,6 +3101,106 @@ mod status_page_tests {
             assert_eq!(view.title, format!("{title} ({}/3)", index + 1));
             assert_eq!(view.options.len(), [20, 20, 1][index]);
             assert!(view.truncated_note.is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_send_only_the_failed_page_as_text_and_keep_button_owners() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = AppConfig::default();
+        let feishu = &mut config.channels.feishu;
+        feishu.base_url = format!("http://{}", listener.local_addr().unwrap());
+        feishu.app_id = "status-pages".into();
+        feishu.app_secret = "test".into();
+        feishu.open_id = "test-owner".into();
+
+        let lang = Lang::Zh;
+        let snapshot = snapshot(41);
+        let mut messages = Vec::new();
+        let serve = async {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let request = super::help_transport_tests::read_request(&mut stream).await;
+                let body: Value = serde_json::from_str(&request).unwrap();
+                let response = if body["app_id"].is_string() {
+                    json!({"code": 0, "tenant_access_token": "token", "expire": 7200})
+                } else {
+                    let content: Value =
+                        serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
+                    messages.push((body["msg_type"].as_str().unwrap().to_owned(), content));
+                    match messages.len() {
+                        2 => json!({"code": 230020, "msg": "rate limited"}),
+                        n => json!({"code": 0, "data": {"message_id": format!("message-{n}")}}),
+                    }
+                }
+                .to_string();
+                let wire = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                    response.len()
+                );
+                stream.write_all(wire.as_bytes()).await.unwrap();
+            }
+        };
+        tokio::select! {
+            _ = send_status_list(&state, "feishu", &config, &snapshot, lang) => {},
+            _ = serve => unreachable!(),
+        }
+
+        assert_eq!(
+            messages
+                .iter()
+                .map(|(kind, _)| kind.as_str())
+                .collect::<Vec<_>>(),
+            ["interactive", "interactive", "text", "interactive"]
+        );
+        // The first page holds the even numbers. Page two holds odd numbers 1 through 39.
+        let failed = Value::Array(
+            snapshot
+                .as_array()
+                .unwrap()
+                .iter()
+                .step_by(2)
+                .take(20)
+                .cloned()
+                .collect(),
+        );
+        let expected = format!(
+            "{} (2/3)\n\n{}",
+            title_status(lang),
+            crate::autochannel::status_text(&failed, lang)
+        );
+        assert_eq!(messages[2].1["text"], expected);
+
+        let pickers = state.select.pickers.lock().unwrap();
+        assert_eq!(pickers.len(), 2);
+        assert_eq!(pickers[0].message_id, "message-1");
+        assert_eq!(
+            pickers[0].options,
+            (1..=20)
+                .map(|i| format!("session-{}", i * 2))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(pickers[1].message_id, "message-4");
+        assert_eq!(pickers[1].options, ["session-41"]);
+        for (message, picker) in [(&messages[0].1, &pickers[0]), (&messages[3].1, &pickers[1])] {
+            assert_eq!(picker.kind, PickerKind::Status);
+            let elements = message["body"]["elements"].as_array().unwrap();
+            assert_eq!(elements[0]["text"]["content"], picker.title);
+            let rows = elements.iter().filter(|el| el["tag"] == "column_set");
+            let indices: Vec<_> = rows
+                .map(|row| {
+                    row["columns"][1]["elements"][0]["behaviors"][0]["value"]["select"]
+                        .as_u64()
+                        .unwrap() as usize
+                })
+                .collect();
+            assert!(indices.into_iter().eq(0..picker.options.len()));
         }
     }
 }
@@ -3123,7 +3286,7 @@ mod help_transport_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
-    async fn read_request(stream: &mut TcpStream) -> String {
+    pub(super) async fn read_request(stream: &mut TcpStream) -> String {
         let mut bytes = Vec::new();
         let mut buffer = [0_u8; 4096];
         let header_end = loop {

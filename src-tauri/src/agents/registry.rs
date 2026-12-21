@@ -2261,21 +2261,22 @@ impl AgentRegistry {
         }))
     }
 
-    /// Feishu alone may recheck these retired numbers. A revival removes the corresponding
-    /// record from either ended history or the eviction map under the same registry lock.
+    /// Capture both halves of the Feishu view in one critical section. No profile
+    /// or server I/O runs under the registry lock.
     #[cfg(target_os = "macos")]
-    pub(crate) fn retired_codex_cli(&self) -> Vec<Value> {
-        let inner = self.inner.lock().unwrap();
-        let mut candidates = inner.evicted_codex_cli.clone();
-        for record in &inner.ended {
-            if let Some(candidate) = RetiredCodexCli::candidate(record) {
-                candidates.insert(record.session_id.clone(), candidate);
+    pub(crate) fn feishu_snapshot(&self) -> (Value, Vec<Value>) {
+        let (snapshot, candidates) = self.snapshot_with(|inner| {
+            let mut candidates = inner.evicted_codex_cli.clone();
+            for record in &inner.ended {
+                if let Some(candidate) = RetiredCodexCli::candidate(record) {
+                    candidates.insert(record.session_id.clone(), candidate);
+                }
             }
-        }
-        for record in &inner.active {
-            candidates.remove(&record.session_id);
-        }
-        drop(inner);
+            for record in &inner.active {
+                candidates.remove(&record.session_id);
+            }
+            candidates
+        });
 
         let mut rows: Vec<_> = candidates
             .into_iter()
@@ -2295,10 +2296,19 @@ impl AgentRegistry {
             })
             .collect();
         rows.sort_unstable_by_key(|row| row["seq"].as_u64());
-        rows
+        (snapshot, rows)
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn retired_codex_cli(&self) -> Vec<Value> {
+        self.feishu_snapshot().1
     }
 
     pub fn snapshot(&self) -> Value {
+        self.snapshot_with(|_| ()).0
+    }
+
+    fn snapshot_with<T>(&self, read: impl FnOnce(&Inner) -> T) -> (Value, T) {
         // 标题按 TTL 重读原生名：改名、或 agent 稍后才生成的名字都会在下一次快照里出现；
         // ended 记录的会话文件依然在盘上，同样处理。
         self.refresh_titles(None);
@@ -2319,6 +2329,7 @@ impl AgentRegistry {
         for r in inner.ended.iter() {
             list.push(r.clone());
         }
+        let extra = read(&inner);
         drop(inner);
         // Inject transient turn/tool state and replace persisted completed time with the effective
         // cumulative value for the current snapshot.
@@ -2369,7 +2380,7 @@ impl AgentRegistry {
                 v
             })
             .collect();
-        Value::Array(arr)
+        (Value::Array(arr), extra)
     }
 
     /// 持久化到 `~/.askhuman/agents.json`（原子写）。best-effort，失败静默。
