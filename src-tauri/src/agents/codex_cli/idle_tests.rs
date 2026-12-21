@@ -2,7 +2,6 @@ use super::*;
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
 use tokio::net::UnixListener;
-use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -55,13 +54,6 @@ fn ours() -> Value {
 
 /// Replay precisely one exchange. Any extra requests (including a retry) fail the test.
 fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
-    fixture_with_changes(steps, None)
-}
-
-fn fixture_with_changes(
-    steps: Vec<Step>,
-    changes: Option<mpsc::Sender<()>>,
-) -> (TempDir, JoinHandle<()>) {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let control = home.path().join("app-server-control");
     std::fs::create_dir(&control).unwrap();
@@ -90,6 +82,7 @@ fn fixture_with_changes(
                 "thread/turns/list" => {
                     assert_eq!(params["threadId"], SID);
                     assert_eq!(params["sortDirection"], "desc");
+                    assert_eq!(params["limit"], 1);
                     if input.is_null() {
                         assert_eq!(params["itemsView"], "notLoaded");
                     } else {
@@ -120,12 +113,6 @@ fn fixture_with_changes(
                 }
                 other => panic!("unexpected method {other}"),
             }
-            // The next write can precede the start acknowledgement or a stale read.
-            if !input.is_null() && !steps.is_empty() {
-                if let Some(tx) = &changes {
-                    tx.try_send(()).unwrap();
-                }
-            }
             let response = if result.get("error").is_some() {
                 json!({"id":request["id"],"error":result["error"]})
             } else {
@@ -135,132 +122,90 @@ fn fixture_with_changes(
                 .await
                 .unwrap();
         }
-        drop(changes);
         assert!(!matches!(ws.next().await, Some(Ok(Message::Text(_)))));
     });
     (home, handle)
 }
 
-#[tokio::test]
-async fn confirm_only_on_rollout_changes_even_when_the_server_projection_lags() {
-    for (items, expected) in [
-        (json!([ours()]), SubmitOutcome::Started),
-        (
-            json!([{"type":"userMessage","clientId":"local"},ours()]),
-            SubmitOutcome::Interjected,
-        ),
-        (json!([]), SubmitOutcome::Unknown),
-    ] {
-        let (tx, rx) = mpsc::channel(1);
-        let (home, server) = fixture_with_changes(
-            vec![
-                submitted(),
-                previous(),
-                history(json!([])),
-                history(json!([])),
-                history(items),
-            ],
-            Some(tx),
+fn turn(items: Value) -> Value {
+    history(items).1["data"][0].take()
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_reads_are_repeated_on_the_approved_schedule() {
+    for last in [false, true] {
+        let start = Instant::now();
+        let mut times = Vec::new();
+        let outcome = confirm_input(Instant::now(), "new", "$input", async || {
+            times.push(start.elapsed().as_millis());
+            Some(match times.len() {
+                1 => previous().1["data"][0].take(),
+                2 => turn(json!([{"type":"userMessage","clientId":"unrelated"}])),
+                10 if last => turn(json!([ours()])),
+                _ => turn(json!([])),
+            })
+        })
+        .await;
+        assert_eq!(
+            times,
+            [0, 250, 750, 1500, 2500, 3500, 4500, 8000, 13000, 20000]
         );
-        let mut connection = connect(home.path()).await.unwrap();
-        let result = submit_once(
-            &mut connection,
-            SID,
-            BODY,
-            "previous",
-            || true,
-            Some(RolloutChanges::Synthetic(rx)),
-        )
-        .await;
-        drop(connection);
-        server.await.unwrap();
-        assert_eq!(result, expected);
+        assert_eq!(
+            outcome,
+            if last {
+                SubmitOutcome::Started
+            } else {
+                SubmitOutcome::Unknown
+            }
+        );
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_history_skips_missed_slots_and_confirmed_interjection_stops_reads() {
+    let start = Instant::now();
+    let mut times = Vec::new();
+    let outcome = confirm_input(Instant::now(), "new", "$input", async || {
+        times.push(start.elapsed().as_millis());
+        if times.len() == 1 {
+            tokio::time::sleep(Duration::from_millis(2000)).await;
+            Some(turn(json!([])))
+        } else {
+            Some(turn(
+                json!([{"type":"userMessage","clientId":"other"},ours()]),
+            ))
+        }
+    })
+    .await;
+    assert_eq!(outcome, SubmitOutcome::Interjected);
+    assert_eq!(times, [0, 2500]);
 }
 
 #[tokio::test]
-async fn a_silent_watch_never_prompts_a_read_or_overrides_a_rejection() {
-    for (reply, expected) in [
-        (submitted(), SubmitOutcome::Unknown),
-        (
-            ("turn/start", json!({"error":{"code":-32602}})),
-            SubmitOutcome::Rejected,
-        ),
-    ] {
-        let (tx, rx) = mpsc::channel(1);
-        let (home, server) = fixture_with_changes(vec![reply], Some(tx));
-        let mut connection = connect(home.path()).await.unwrap();
-        let result = submit_once(
-            &mut connection,
-            SID,
-            BODY,
-            "previous",
-            || true,
-            Some(RolloutChanges::Synthetic(rx)),
-        )
-        .await;
-        drop(connection);
-        server.await.unwrap();
-        assert_eq!(result, expected);
-    }
-}
-
-#[test]
-fn watch_only_changes_to_the_exact_session_file_in_this_profile() {
-    use std::os::unix::fs::symlink;
-
-    let home = tempfile::tempdir().unwrap();
-    let sessions = home.path().join("sessions/2026/01/02");
-    std::fs::create_dir_all(&sessions).unwrap();
-    let name = format!("rollout-2026-01-02T03-04-05-{SID}.jsonl");
-    let file = sessions.join(&name);
-    let other = home.path().join(&name);
-    std::fs::write(&file, []).unwrap();
-    std::fs::write(&other, []).unwrap();
-    let path = rollout_path(home.path(), SID, &file).unwrap();
-    assert_eq!(path, file.canonicalize().unwrap());
-    assert!(rollout_path(home.path(), "other", &file).is_none());
-    assert!(rollout_path(home.path(), SID, &other).is_none());
-    assert!(rollout_path(home.path(), SID, Path::new(&name)).is_none());
-    let link = sessions.join("alias");
-    symlink(&other, &link).unwrap();
-    assert!(rollout_path(home.path(), SID, &link).is_none());
-
-    std::fs::hard_link(&file, sessions.join("alias-hard")).unwrap();
-    assert!(rollout_path(home.path(), SID, &file).is_none());
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn consecutive_rollout_appends_are_observed_without_closing_the_writer() {
-    use std::io::Write;
-
-    let home = tempfile::tempdir().unwrap();
-    let sessions = home.path().join("sessions");
-    std::fs::create_dir(&sessions).unwrap();
-    let path = sessions.join(format!("rollout-2026-01-02T03-04-05-{SID}.jsonl"));
-    let mut writer = std::fs::OpenOptions::new()
-        .create_new(true)
-        .append(true)
-        .open(&path)
-        .unwrap();
-    let path = rollout_path(home.path(), SID, &path).unwrap();
-    let Some(RolloutChanges::File(watch)) = watch_rollout(path) else {
-        panic!("could not watch the rollout");
-    };
-    // A real recorder already holds the file open at registration. Both writes
-    // precede the wait, as they can during the start acknowledgement and a read.
-    for _ in 0..2 {
-        writer.write_all(b"{}\n").unwrap();
-        writer.flush().unwrap();
-        assert_eq!(watch.queue.wait(None).unwrap(), [Ready::FileChanged]);
-    }
-    drop(writer);
+async fn a_late_input_needs_one_submission_and_only_reads_after_acknowledgment() {
+    let (home, server) = fixture(vec![
+        loaded(),
+        metadata(),
+        previous(),
+        submitted(),
+        history(json!([])),
+        history(json!([ours()])),
+    ]);
+    let pending = submit_idle(home.path(), SID, BODY, || true).await.unwrap();
+    let result = pending.confirm().await;
+    server.await.unwrap();
+    assert_eq!(result, SubmitOutcome::Started);
 }
 
 async fn check(steps: Vec<Step>, expected: SubmitOutcome) {
+    let accepted = steps.contains(&submitted());
     let (dir, server) = fixture(steps);
-    let outcome = submit_idle(dir.path(), SID, BODY, || true).await;
+    let result = submit_idle(dir.path(), SID, BODY, || true).await;
+    assert_eq!(result.is_ok(), accepted);
+    let outcome = match result {
+        Ok(pending) => pending.confirm().await,
+        Err(outcome) => outcome,
+    };
     server.await.unwrap();
     assert_eq!(outcome, expected);
 }
@@ -316,10 +261,10 @@ async fn a_single_text_input_starts_a_new_turn_or_joins_the_local_turn() {
 #[tokio::test]
 async fn stale_or_ineligible_threads_are_never_submitted() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
-    assert_eq!(
+    assert!(matches!(
         submit_idle(dir.path(), SID, BODY, || true).await,
-        SubmitOutcome::Unavailable
-    );
+        Err(SubmitOutcome::Unavailable)
+    ));
     check(
         vec![("thread/loaded/list", json!({"data":[]}))],
         SubmitOutcome::Unloaded,
@@ -353,10 +298,10 @@ async fn stale_or_ineligible_threads_are_never_submitted() {
         check(vec![loaded(), target], SubmitOutcome::Working).await;
     }
     let (home, server) = fixture(vec![loaded(), metadata(), previous()]);
-    assert_eq!(
+    assert!(matches!(
         submit_idle(home.path(), SID, BODY, || false).await,
-        SubmitOutcome::Rejected
-    );
+        Err(SubmitOutcome::Rejected)
+    ));
     server.await.unwrap();
 }
 
@@ -368,8 +313,12 @@ async fn never_retry_or_credit_an_unrelated_or_unproven_start() {
     partial.1["data"][0]["itemsView"] = json!("summary");
     let mut wrong_thread = history(json!([ours()]));
     wrong_thread.1["data"][0]["threadId"] = json!("other");
+    check(
+        vec![loaded(), metadata(), previous(), submitted(), wrong_thread],
+        SubmitOutcome::Unknown,
+    )
+    .await;
     for evidence in [
-        wrong_thread,
         history(json!([])),
         history(json!([{"type":"userMessage","clientId":"other"}])),
         history(json!([{"type":"userMessage","content":[{"type":"text","text":BODY}]}])),
@@ -379,17 +328,21 @@ async fn never_retry_or_credit_an_unrelated_or_unproven_start() {
         stale,
         partial,
     ] {
-        check(
-            vec![loaded(), metadata(), previous(), submitted(), evidence],
-            SubmitOutcome::Unknown,
-        )
+        let mut attempts = 0;
+        let result = confirm_input(Instant::now(), "new", "$input", async || {
+            attempts += 1;
+            (attempts == 1).then(|| evidence.1["data"][0].clone())
+        })
         .await;
+        assert_eq!(result, SubmitOutcome::Unknown);
+        assert_eq!(attempts, 2);
     }
     for result in [
         Value::Null,
         json!({"queuedSubmission":{"id":"q"}}),
         json!({"turn":{"id":"previous","status":"inProgress"}}),
         json!({"turn":{"id":"new","status":"inProgress","threadId":"other"}}),
+        json!({"turn":{"id":"new","status":"queued"}}),
         json!({"error":{"code":-32603,"message":"internal"}}),
     ] {
         check(

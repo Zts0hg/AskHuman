@@ -10,8 +10,8 @@
 //! same `kqueue` wait. Nothing polls.
 
 use super::job::{read_spec, Spec, SPEC_FILE, STDERR_LOG, STDOUT_LOG};
+use super::kq::{Kqueue, Ready};
 use super::registry::{self, Handoff};
-use crate::kqueue::{Kqueue, Ready};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
