@@ -10,17 +10,34 @@ fn select_home(prepared: Option<PathBuf>, required: bool) -> Option<PathBuf> {
     prepared.or_else(|| (!required).then(crate::paths::codex_dir))
 }
 
+fn profile_roots(
+    prepared: Option<PathBuf>,
+    _dev: bool,
+    required: bool,
+    _extra: impl FnOnce() -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    select_home(prepared, required).into_iter().collect()
+}
+
 fn home_for(sid: &str) -> Option<PathBuf> {
     let profile = session::for_native(AgentKind::Codex, sid);
-    select_home(
+    profile_roots(
         profile
             .filter(|profile| profile.prepared)
             .map(|p| p.directory),
+        crate::dev_instance::is_dev_instance_context(),
         session::requires_test_profile(),
+        || crate::integrations::agent_profiles::enabled_roots(AgentKind::Codex),
     )
+    .into_iter()
+    .next()
 }
 
 fn is_cli(record: &Value) -> bool {
+    cli_target(record, crate::codex_desktop::queue_send_available)
+}
+
+fn cli_target(record: &Value, _desktop_queue: impl FnOnce(&str) -> bool) -> bool {
     record["kind"] == "codex" && !crate::codex_desktop::is_desktop_session(record)
 }
 
@@ -76,7 +93,19 @@ fn project(mut snapshot: Value, retired: Vec<Value>, available: &HashSet<String>
 }
 
 pub(super) async fn status(state: &ServerState) -> Value {
+    status_with(state, |state, retired| lookup(state, retired)).await
+}
+
+async fn status_with<'a, F: std::future::Future<Output = HashSet<String>>>(
+    state: &'a ServerState,
+    lookup: impl FnOnce(&'a ServerState, Vec<Value>) -> F,
+) -> Value {
     let retired = state.agents.retired_codex_cli();
+    let available = lookup(state, retired.clone()).await;
+    project(state.agents.snapshot(), retired, &available)
+}
+
+async fn lookup(_state: &ServerState, retired: Vec<Value>) -> HashSet<String> {
     let mut profiles: HashMap<PathBuf, Vec<String>> = HashMap::new();
     for r in &retired {
         let Some(sid) = r["sessionId"].as_str() else {
@@ -90,7 +119,7 @@ pub(super) async fn status(state: &ServerState) -> Value {
     for (home, ids) in profiles {
         available.extend(codex_cli::available_idle(&home, &ids).await);
     }
-    project(state.agents.snapshot(), retired, &available)
+    available
 }
 
 fn marker(root: &Path, app: &str, sender: &str, id: &str) -> PathBuf {
@@ -302,6 +331,106 @@ mod tests {
     use crate::agents::interject::{PollOutcome, WaitOutcome};
     use crate::autochannel::{classify, find_by_seq, Command, Parsed};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_unassigned_number_cannot_be_reinterpreted_after_registration() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let ev = event("early");
+        let request = || dispatch(&state, &config, &ev, 1, "hello", Lang::En, dir.path());
+        assert!(matches!(request().await, Handled::Reply(_)));
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, "new", None, None);
+        assert!(matches!(request().await, Handled::Silent));
+        assert_eq!(state.interject.pending_count("new"), 0);
+    }
+
+    #[tokio::test]
+    async fn a_non_cli_delivery_cannot_be_replayed_into_a_cli_after_renumbering() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = test_state(dir.path());
+        let config = configured(&first);
+        first
+            .agents
+            .upsert_working(AgentKind::Claude, "other", None, None);
+        let ev = event("other-first");
+        assert!(matches!(
+            dispatch(&first, &config, &ev, 1, "hello", Lang::En, dir.path()).await,
+            Handled::Other
+        ));
+        let next_dir = tempfile::tempdir().unwrap();
+        let next = test_state(next_dir.path());
+        let config = configured(&next);
+        next.agents
+            .upsert_working(AgentKind::Codex, "new", None, None);
+        assert!(matches!(
+            dispatch(&next, &config, &ev, 1, "hello", Lang::En, dir.path()).await,
+            Handled::Silent
+        ));
+        assert_eq!(next.interject.pending_count("new"), 0);
+    }
+
+    #[test]
+    fn legacy_dev_without_a_binding_cannot_use_the_default_home() {
+        assert!(profile_roots(None, true, false, || vec!["daily".into()]).is_empty());
+    }
+
+    #[test]
+    fn system_includes_enabled_extra_profiles_and_removes_duplicates() {
+        let daily = crate::paths::codex_dir();
+        let extra = daily.join("extra");
+        let homes = profile_roots(None, false, false, || {
+            vec![extra.clone(), daily.clone(), extra.clone()]
+        });
+        assert_eq!(homes, vec![daily, extra]);
+    }
+
+    #[test]
+    fn queue_capable_desktop_does_not_require_an_ipc_marker() {
+        let row = json!({"seq":1,"sessionId":"desktop","kind":"codex","state":"idle"});
+        assert!(!cli_target(&row, |sid| sid == "desktop"));
+        assert!(cli_target(&row, |_| false));
+    }
+
+    #[test]
+    fn verified_idle_overrides_stale_working_without_changing_pending_rows() {
+        let snapshot = json!([
+            {"kind":"codex","sessionId":"stale","state":"working","seq":1},
+            {"kind":"codex","sessionId":"pending","state":"working","seq":2,"waitingRequestId":"ask"},
+            {"kind":"codex","sessionId":"busy","state":"working","seq":3}
+        ]);
+        let projected = project(
+            snapshot.clone(),
+            vec![],
+            &HashSet::from(["stale".to_owned(), "pending".to_owned()]),
+        );
+        assert_eq!(projected[0]["state"], "idle");
+        assert_eq!(projected[1], snapshot[1]);
+        assert_eq!(projected[2], snapshot[2]);
+    }
+
+    #[tokio::test]
+    async fn status_cannot_lose_a_session_expiring_during_the_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.agents.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnEnd,
+            "crossing",
+            None,
+            None,
+            now_secs() - 7200,
+        );
+        let result = status_with(&state, |_, _| async {
+            assert!(state.agents.ttl_sweep());
+            HashSet::new()
+        })
+        .await;
+        assert_eq!(result[0]["state"], "idle");
+        assert_eq!(state.agents.snapshot()[0]["state"], "ended");
+    }
 
     #[test]
     fn expired_cli_is_visible_only_in_the_verified_feishu_view() {
