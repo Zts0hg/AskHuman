@@ -57,8 +57,6 @@ mod inline_links;
 mod integrations;
 mod ios;
 mod ipc;
-#[cfg(target_os = "macos")]
-mod kqueue;
 #[cfg(target_os = "linux")]
 mod linux_runtime;
 mod local_image;

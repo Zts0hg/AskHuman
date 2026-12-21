@@ -210,7 +210,20 @@ pub(super) async fn dispatch(
     if !can_start() {
         return Handled::Idle(SubmitOutcome::Rejected);
     }
-    let result = codex_cli::submit_idle(&home, sid, body, can_start).await;
+    let result = match codex_cli::submit_idle(&home, sid, body, can_start).await {
+        Ok(pending) => {
+            // Keep submission ordered, but leave the listener free for other commands.
+            // Finish the provisional send before delivering the verified result.
+            let config = config.clone();
+            tokio::spawn(async move {
+                let notice = send_receipt(&config, IdleReceipt::Submitted, lang);
+                let (_, outcome) = tokio::join!(notice, pending.confirm());
+                send_idle_receipt(&config, outcome, lang).await;
+            });
+            return Handled::Silent;
+        }
+        Err(outcome) => outcome,
+    };
     if matches!(result, SubmitOutcome::Working | SubmitOutcome::Rejected)
         && target(state, seq)
             .is_some_and(|r| is_cli(&r) && r["sessionId"] == sid && r["state"] == "working")
@@ -220,14 +233,40 @@ pub(super) async fn dispatch(
     Handled::Idle(result)
 }
 
-/// Only a delivery result crosses this boundary. A failed receipt must never
-/// re-enter dispatch, submit another turn or append an interjection.
+enum IdleReceipt {
+    Submitted,
+    Final(SubmitOutcome),
+}
+
+impl IdleReceipt {
+    fn details(self, lang: Lang) -> (String, String) {
+        match self {
+            Self::Submitted => {
+                let text = match lang {
+                    Lang::Zh => "消息已提交，正在确认送达情况。",
+                    Lang::En => "Message submitted. Checking delivery.",
+                };
+                ("Submitted".into(), text.into())
+            }
+            Self::Final(outcome) => (format!("{outcome:?}"), receipt(outcome, lang)),
+        }
+    }
+}
+
 pub(super) async fn send_idle_receipt(config: &AppConfig, outcome: SubmitOutcome, lang: Lang) {
+    send_receipt(config, IdleReceipt::Final(outcome), lang).await;
+}
+
+/// Only a receipt crosses this boundary. A failed receipt must never
+/// re-enter dispatch, submit another turn or append an interjection.
+async fn send_receipt(config: &AppConfig, stage: IdleReceipt, lang: Lang) {
     use crate::feishu::client::{receipt_failure_kind, FeishuClient};
 
     let started = std::time::Instant::now();
+    let (outcome, text) = stage.details(lang);
+    // Each call creates a fresh UUID. Only retries of that same receipt reuse it.
     let result = match FeishuClient::new(&config.channels.feishu) {
-        Ok(client) => client.send_cli_receipt(&receipt(outcome, lang)).await,
+        Ok(client) => client.send_cli_receipt(&text).await,
         Err(error) => Err(error),
     };
     let delivery = match &result {
@@ -236,7 +275,7 @@ pub(super) async fn send_idle_receipt(config: &AppConfig, outcome: SubmitOutcome
         Err(error) => receipt_failure_kind(error),
     };
     log(&format!(
-        "feishu CLI receipt: outcome={outcome:?} delivery={delivery} elapsed_ms={}",
+        "feishu CLI receipt: outcome={outcome} delivery={delivery} elapsed_ms={}",
         started.elapsed().as_millis()
     ));
 }
@@ -517,6 +556,33 @@ mod tests {
         assert!(matches!(result, Handled::Idle(SubmitOutcome::Rejected)));
         assert!(state.registry.waiting_for_session(sid));
         assert_eq!(state.interject.pending_count(sid), 0);
+    }
+
+    #[test]
+    fn submission_notice_is_distinct_from_every_final_receipt() {
+        use SubmitOutcome::*;
+        for (lang, expected) in [
+            (Lang::Zh, "消息已提交，正在确认送达情况。"),
+            (Lang::En, "Message submitted. Checking delivery."),
+        ] {
+            let (stage, notice) = IdleReceipt::Submitted.details(lang);
+            assert_eq!(stage, "Submitted");
+            assert_eq!(notice, expected);
+            for outcome in [
+                Started,
+                Interjected,
+                Unknown,
+                Unavailable,
+                Unloaded,
+                Working,
+                Rejected,
+            ] {
+                let (label, text) = IdleReceipt::Final(outcome).details(lang);
+                assert_eq!(label, format!("{outcome:?}"));
+                assert_ne!(text, notice);
+                assert_eq!(text, receipt(outcome, lang));
+            }
+        }
     }
 
     #[test]
