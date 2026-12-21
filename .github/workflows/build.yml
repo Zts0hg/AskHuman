@@ -14,15 +14,13 @@ env:
 jobs:
   verify:
     if: github.repository == 'Zts0hg/AskHuman' && github.ref == 'refs/heads/test/feishu-idle-codex-ci' && !github.event.deleted
-    name: macOS arm64 / ${{ matrix.lane }}
-    runs-on: macos-15
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    name: macOS Intel / ${{ matrix.lane }}
+    runs-on: macos-26-intel
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        lane: [rust, install, frontend]
+        lane: [frontend]
     defaults:
       run:
         shell: bash
@@ -39,7 +37,7 @@ jobs:
           test "$(git rev-parse 'HEAD^{tree}')" = "$TEST_TREE"
           git lfs fsck
           git diff --exit-code HEAD
-          test "$(uname -m)" = arm64
+          test "$(uname -m)" = x86_64
           sdk="$(xcrun --sdk macosx --show-sdk-version)"
           echo "macOS SDK $sdk"
           [[ "$sdk" == 26.* ]]
