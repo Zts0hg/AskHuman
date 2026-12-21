@@ -232,7 +232,7 @@ pub(crate) async fn submit_idle(
     homes: &[PathBuf],
     sid: &str,
     body: &str,
-    still_allowed: impl FnOnce() -> bool,
+    still_allowed: impl FnOnce() -> Result<(), SubmitOutcome>,
 ) -> Result<Confirmation, SubmitOutcome> {
     if sid.is_empty() || body.trim().is_empty() {
         return Err(SubmitOutcome::Rejected);
@@ -247,9 +247,7 @@ pub(crate) async fn submit_idle(
         "threadId":sid, "clientUserMessageId":input_id,
         "input":[{"type":"text","text":body,"text_elements":[]}],
     });
-    if !still_allowed() {
-        return Err(SubmitOutcome::Rejected);
-    }
+    still_allowed()?;
     let Ok(response) = server.exchange("turn/start", params).await else {
         return Err(SubmitOutcome::Unknown);
     };

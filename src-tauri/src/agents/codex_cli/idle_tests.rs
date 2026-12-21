@@ -292,7 +292,7 @@ async fn a_late_input_needs_one_submission_and_only_reads_after_acknowledgment()
         history(json!([])),
         history(json!([ours()])),
     ]);
-    let pending = submit_idle(&[home.path().to_owned()], SID, BODY, || true)
+    let pending = submit_idle(&[home.path().to_owned()], SID, BODY, || Ok(()))
         .await
         .unwrap();
     let result = pending.confirm().await;
@@ -303,7 +303,7 @@ async fn a_late_input_needs_one_submission_and_only_reads_after_acknowledgment()
 async fn check(steps: Vec<Step>, expected: SubmitOutcome) {
     let accepted = steps.contains(&submitted());
     let (dir, server) = fixture(steps);
-    let result = submit_idle(&[dir.path().to_owned()], SID, BODY, || true).await;
+    let result = submit_idle(&[dir.path().to_owned()], SID, BODY, || Ok(())).await;
     assert_eq!(result.is_ok(), accepted);
     let outcome = match result {
         Ok(pending) => pending.confirm().await,
@@ -335,7 +335,7 @@ async fn an_enabled_extra_home_can_be_the_only_owner_for_list_and_send() {
         history(json!([ours()])),
     ]);
     let homes = [daily.path().to_owned(), extra.path().to_owned()];
-    let accepted = submit_idle(&homes, SID, BODY, || true).await.unwrap();
+    let accepted = submit_idle(&homes, SID, BODY, || Ok(())).await.unwrap();
     assert_eq!(accepted.confirm().await, SubmitOutcome::Started);
     primary.await.unwrap();
     secondary.await.unwrap();
@@ -352,7 +352,7 @@ async fn duplicate_loaded_ids_or_an_unreadable_service_prevent_a_start() {
                 assert!(available_idle(&homes, &[SID.to_owned()]).await.is_empty());
             } else {
                 assert!(matches!(
-                    submit_idle(&homes, SID, BODY, || true).await,
+                    submit_idle(&homes, SID, BODY, || Ok(())).await,
                     Err(SubmitOutcome::Ambiguous)
                 ));
             }
@@ -426,7 +426,7 @@ async fn a_single_text_input_starts_a_new_turn_or_joins_the_local_turn() {
 async fn stale_or_ineligible_threads_are_never_submitted() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     assert!(matches!(
-        submit_idle(&[dir.path().to_owned()], SID, BODY, || true).await,
+        submit_idle(&[dir.path().to_owned()], SID, BODY, || Ok(())).await,
         Err(SubmitOutcome::Unavailable)
     ));
     check(
@@ -463,12 +463,12 @@ async fn stale_or_ineligible_threads_are_never_submitted() {
         target.1["thread"]["status"] = json!({"type":"active","activeFlags":flags});
         check(vec![loaded(), target], SubmitOutcome::Working).await;
     }
-    let (home, server) = fixture(vec![loaded(), metadata(), previous()]);
-    assert!(matches!(
-        submit_idle(&[home.path().to_owned()], SID, BODY, || false).await,
-        Err(SubmitOutcome::Rejected)
-    ));
-    server.await.unwrap();
+    for refusal in [SubmitOutcome::Rejected, SubmitOutcome::Working] {
+        let (home, server) = fixture(vec![loaded(), metadata(), previous()]);
+        let result = submit_idle(&[home.path().to_owned()], SID, BODY, || Err(refusal)).await;
+        assert!(matches!(result, Err(reason) if reason == refusal));
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]

@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 env:
-  TEST_SHA: '37e47d4a1d0cba9b660981d506ae52188938e1fa'
-  TEST_TREE: '5e39da0af9af1ac74b27a7842b40255741d04b4f'
+  TEST_SHA: '9a915df3febb6f1287e7bbcc1aba790d7a7b3ee6'
+  TEST_TREE: '400fe0379955519cf3b3bac3c458c421ff6b0f45'
 
 jobs:
   verify:
