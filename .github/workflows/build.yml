@@ -8,8 +8,8 @@ permissions:
   contents: read
 
 env:
-  TEST_SHA: '8aafb6352e54c8afa8bdd61aa2e3cfcad99c6986'
-  TEST_TREE: 'f33c1f8f1e58dcdab7fb49948c2f86513bea7379'
+  TEST_SHA: '37e47d4a1d0cba9b660981d506ae52188938e1fa'
+  TEST_TREE: '5e39da0af9af1ac74b27a7842b40255741d04b4f'
 
 jobs:
   verify:
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        lane: [rust]
+        lane: [rust, install, frontend]
     defaults:
       run:
         shell: bash

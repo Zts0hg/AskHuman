@@ -23,6 +23,27 @@ enum MessageDelivery {
     CliReceipt,
 }
 
+impl MessageDelivery {
+    fn should_retry(&self, error: &FeishuError) -> bool {
+        match self {
+            Self::Once(_) => false,
+            Self::Card => error.is_transient_message_create_failure(),
+            #[cfg(target_os = "macos")]
+            Self::CliReceipt => {
+                // Preserve Feishu's known Internal Error on HTTP 400. A malformed
+                // client error, forbidden request or rate limit is not transient.
+                let (code, status) = receipt_error_codes(error);
+                match (status, code) {
+                    (Some(408 | 425), _) | (Some(400), Some(230001)) => {}
+                    (Some(400..=499), _) => return false,
+                    _ => {}
+                }
+                error.is_transient_message_create_failure()
+            }
+        }
+    }
+}
+
 type DescribeError = fn(&FeishuError) -> String;
 
 #[cfg(target_os = "macos")]
@@ -35,17 +56,22 @@ pub(crate) fn receipt_failure_kind(error: &FeishuError) -> &'static str {
     }
 }
 
-// Receipt diagnostics and channel health must never include the response body or identifiers.
 #[cfg(target_os = "macos")]
-fn receipt_failure_summary(error: &FeishuError) -> String {
-    use std::fmt::Write;
-    let (code, status) = match error {
+fn receipt_error_codes(error: &FeishuError) -> (Option<i64>, Option<u16>) {
+    match error {
         FeishuError::Api {
             code, http_status, ..
         } => (*code, *http_status),
         FeishuError::BadResponse { http_status, .. } => (None, *http_status),
         FeishuError::EmptyConfig(_) | FeishuError::Network(_) => (None, None),
-    };
+    }
+}
+
+// Receipt diagnostics and channel health must never include the response body or identifiers.
+#[cfg(target_os = "macos")]
+fn receipt_failure_summary(error: &FeishuError) -> String {
+    use std::fmt::Write;
+    let (code, status) = receipt_error_codes(error);
     let mut summary = format!("kind={}", receipt_failure_kind(error));
     if let Some(code) = code {
         let _ = write!(summary, " code={code}");
@@ -243,8 +269,7 @@ impl FeishuClient {
                     .await;
                 match (response, retry_label) {
                     (Ok(value), _) => return Ok(value),
-                    (Err(error), Some(label))
-                        if attempt == 0 && error.is_transient_message_create_failure() =>
+                    (Err(error), Some(label)) if attempt == 0 && delivery.should_retry(&error) =>
                     {
                         eprintln!(
                             "[feishu] transient {label} creation failure; retrying once after {}ms: {}",
@@ -796,6 +821,25 @@ mod tests {
             ),
         ] {
             assert_eq!(receipt_failure_summary(&error), summary);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cli_receipt_preserves_known_internal_errors_but_respects_client_refusals() {
+        for status in 400..=499 {
+            for error in [
+                FeishuError::bad_response_with_metadata(Some(status), None),
+                FeishuError::api_response(Some(230001), "Internal Error", Some(status), None),
+            ] {
+                assert_eq!(
+                    MessageDelivery::CliReceipt.should_retry(&error),
+                    matches!(status, 408 | 425)
+                        || (status == 400 && matches!(error, FeishuError::Api { .. })),
+                    "HTTP {status}"
+                );
+                assert!(MessageDelivery::Card.should_retry(&error));
+            }
         }
     }
 
