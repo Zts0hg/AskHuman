@@ -192,6 +192,22 @@ fn authorized(event: &Value, config: &AppConfig) -> bool {
         && event["sender"]["sender_id"]["open_id"] == bot.open_id.trim()
 }
 
+/// This decision is made before the only write. It cannot turn a transport
+/// failure or a server rejection into a second attempt.
+fn check_transition(was_working: bool, now_working: bool) -> Result<(), SubmitOutcome> {
+    if !was_working && now_working {
+        return Err(SubmitOutcome::Working);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_local_turn_start_before_submission_uses_the_working_path() {
+    assert_eq!(check_transition(false, true), Err(SubmitOutcome::Working));
+    assert_eq!(check_transition(true, true), Ok(()));
+    assert_eq!(check_transition(false, false), Ok(()));
+}
+
 pub(super) enum Handled {
     Other,
     Silent,
@@ -275,15 +291,17 @@ async fn dispatch_in(
     }
     let homes = profiles(sid);
     let can_start = || {
-        !waiting(state, sid)
-            && target(state, seq).is_some_and(|r| {
-                r["sessionId"] == sid
-                    && (was_working || r["state"] != "working")
-                    && eligible(&r)
-                    && cli_target(&r, crate::codex_desktop::queue_send_available)
-            })
-            && profiles(sid) == homes
-            && still_authorized()
+        let current = target(state, seq).ok_or(SubmitOutcome::Rejected)?;
+        if current["sessionId"] != sid
+            || !eligible(&current)
+            || !cli_target(&current, crate::codex_desktop::queue_send_available)
+            || profiles(sid) != homes
+            || waiting(state, sid)
+            || !still_authorized()
+        {
+            return Err(SubmitOutcome::Rejected);
+        }
+        check_transition(was_working, current["state"] == "working")
     };
     let result = match codex_cli::submit_idle(&homes, sid, body, can_start).await {
         Ok(pending) => {
