@@ -148,17 +148,31 @@ async fn preflight(server: &mut Connection, sid: &str) -> Result<String, SubmitO
 /// Only an acknowledged submission can be handed off for a provisional receipt
 /// and read-only confirmation. No user text is retained for replay.
 pub(crate) struct Confirmation {
-    server: Connection,
-    sid: String,
+    history: ThreadHistory,
     turn_id: String,
     input_id: String,
     accepted: Instant,
 }
 
+/// The verifier only needs a single, thread-scoped read operation.
+trait History {
+    fn latest(&mut self) -> impl std::future::Future<Output = Option<Value>> + Send;
+}
+
+struct ThreadHistory {
+    server: Connection,
+    sid: String,
+}
+
+impl History for ThreadHistory {
+    async fn latest(&mut self) -> Option<Value> {
+        latest_turn(&mut self.server, &self.sid, "full").await
+    }
+}
+
 impl Confirmation {
-    pub(crate) async fn confirm(mut self) -> SubmitOutcome {
-        let read = async || latest_turn(&mut self.server, &self.sid, "full").await;
-        confirm_input(self.accepted, &self.turn_id, &self.input_id, read).await
+    pub(crate) async fn confirm(self) -> SubmitOutcome {
+        confirm_input(self.accepted, &self.turn_id, &self.input_id, self.history).await
     }
 }
 
@@ -202,8 +216,10 @@ pub(crate) async fn submit_idle(
         return Err(SubmitOutcome::Unknown);
     }
     Ok(Confirmation {
-        server,
-        sid: sid.to_owned(),
+        history: ThreadHistory {
+            server,
+            sid: sid.to_owned(),
+        },
         turn_id: turn_id.to_owned(),
         input_id,
         accepted: Instant::now(),
@@ -218,7 +234,7 @@ async fn confirm_input(
     accepted: Instant,
     turn_id: &str,
     input_id: &str,
-    mut read: impl AsyncFnMut() -> Option<Value>,
+    mut history: impl History,
 ) -> SubmitOutcome {
     for offset in CHECK_MS {
         if offset != 0 {
@@ -229,7 +245,7 @@ async fn confirm_input(
             }
             tokio::time::sleep_until(next).await;
         }
-        let Some(turn) = read().await else {
+        let Some(turn) = history.latest().await else {
             return SubmitOutcome::Unknown;
         };
         if turn["id"] == turn_id && turn["itemsView"] == "full" {

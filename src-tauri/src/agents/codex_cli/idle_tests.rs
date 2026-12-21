@@ -131,21 +131,46 @@ fn turn(items: Value) -> Value {
     history(items).1["data"][0].take()
 }
 
+struct Script<'a> {
+    started: Instant,
+    times: &'a mut Vec<u128>,
+    turns: std::vec::IntoIter<Value>,
+    delay_first: Duration,
+}
+
+impl History for Script<'_> {
+    async fn latest(&mut self) -> Option<Value> {
+        self.times.push(self.started.elapsed().as_millis());
+        if self.times.len() == 1 && !self.delay_first.is_zero() {
+            tokio::time::sleep(self.delay_first).await;
+        }
+        self.turns.next()
+    }
+}
+
+async fn replay(turns: Vec<Value>, delay_first: Duration) -> (SubmitOutcome, Vec<u128>) {
+    let started = Instant::now();
+    let mut times = Vec::new();
+    let script = Script {
+        started,
+        times: &mut times,
+        turns: turns.into_iter(),
+        delay_first,
+    };
+    let outcome = confirm_input(started, "new", "$input", script).await;
+    (outcome, times)
+}
+
 #[tokio::test(start_paused = true)]
 async fn only_reads_are_repeated_on_the_approved_schedule() {
     for last in [false, true] {
-        let start = Instant::now();
-        let mut times = Vec::new();
-        let outcome = confirm_input(Instant::now(), "new", "$input", async || {
-            times.push(start.elapsed().as_millis());
-            Some(match times.len() {
-                1 => previous().1["data"][0].take(),
-                2 => turn(json!([{"type":"userMessage","clientId":"unrelated"}])),
-                10 if last => turn(json!([ours()])),
-                _ => turn(json!([])),
-            })
-        })
-        .await;
+        let mut turns = vec![turn(json!([])); 10];
+        turns[0] = previous().1["data"][0].take();
+        turns[1] = turn(json!([{"type":"userMessage","clientId":"unrelated"}]));
+        if last {
+            turns[9] = turn(json!([ours()]));
+        }
+        let (outcome, times) = replay(turns, Duration::ZERO).await;
         assert_eq!(
             times,
             [0, 250, 750, 1500, 2500, 3500, 4500, 8000, 13000, 20000]
@@ -163,20 +188,11 @@ async fn only_reads_are_repeated_on_the_approved_schedule() {
 
 #[tokio::test(start_paused = true)]
 async fn slow_history_skips_missed_slots_and_confirmed_interjection_stops_reads() {
-    let start = Instant::now();
-    let mut times = Vec::new();
-    let outcome = confirm_input(Instant::now(), "new", "$input", async || {
-        times.push(start.elapsed().as_millis());
-        if times.len() == 1 {
-            tokio::time::sleep(Duration::from_millis(2000)).await;
-            Some(turn(json!([])))
-        } else {
-            Some(turn(
-                json!([{"type":"userMessage","clientId":"other"},ours()]),
-            ))
-        }
-    })
-    .await;
+    let turns = vec![
+        turn(json!([])),
+        turn(json!([{"type":"userMessage","clientId":"other"},ours()])),
+    ];
+    let (outcome, times) = replay(turns, Duration::from_secs(2)).await;
     assert_eq!(outcome, SubmitOutcome::Interjected);
     assert_eq!(times, [0, 2500]);
 }
@@ -328,14 +344,9 @@ async fn never_retry_or_credit_an_unrelated_or_unproven_start() {
         stale,
         partial,
     ] {
-        let mut attempts = 0;
-        let result = confirm_input(Instant::now(), "new", "$input", async || {
-            attempts += 1;
-            (attempts == 1).then(|| evidence.1["data"][0].clone())
-        })
-        .await;
+        let (result, times) = replay(vec![evidence.1["data"][0].clone()], Duration::ZERO).await;
         assert_eq!(result, SubmitOutcome::Unknown);
-        assert_eq!(attempts, 2);
+        assert_eq!(times.len(), 2);
     }
     for result in [
         Value::Null,
