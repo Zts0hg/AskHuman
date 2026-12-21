@@ -17,6 +17,14 @@ pub(super) async fn status_snapshot(state: &ServerState, channel: &str) -> serde
     state.agents.snapshot()
 }
 
+fn status_pages(
+    _channel_id: &str,
+    title: String,
+    options: Vec<crate::select::SelectOption>,
+) -> Vec<(String, Vec<crate::select::SelectOption>)> {
+    vec![(title, options)]
+}
+
 // ===== IM 入站消费（命令 /here、/status…）/ 活跃槽 / 补推在途 =====
 
 /// 确保各已启用 IM 的入站消费任务在线，使守护进程**在世期间**能收到任何入站消息（命令 / 引导 / 作答确认）。
@@ -1858,24 +1866,28 @@ pub(super) async fn handle_inbound(
                         now_secs(),
                         lang,
                     );
-                    let sent = send_agent_picker(
-                        state,
-                        channel_id,
-                        &config,
-                        PickerKind::Status,
-                        crate::select::title_status(lang),
-                        opts,
-                        None,
-                        lang,
-                    )
-                    .await;
-                    if !sent {
-                        let _ = reply_channel_text(
+                    for (title, options) in
+                        status_pages(channel_id, crate::select::title_status(lang), opts)
+                    {
+                        let sent = send_agent_picker(
+                            state,
                             channel_id,
                             &config,
-                            &crate::autochannel::status_text(&snapshot, lang),
+                            PickerKind::Status,
+                            title,
+                            options,
+                            None,
+                            lang,
                         )
                         .await;
+                        if !sent {
+                            let _ = reply_channel_text(
+                                channel_id,
+                                &config,
+                                &crate::autochannel::status_text(&snapshot, lang),
+                            )
+                            .await;
+                        }
                     }
                 }
             }
@@ -2991,6 +3003,43 @@ pub(super) fn fs_text_and_sender(event: &serde_json::Value) -> Option<(String, S
     let content: serde_json::Value = serde_json::from_str(content_str).ok()?;
     let text = content.get("text").and_then(|v| v.as_str())?.to_string();
     Some((open_id, text))
+}
+
+#[cfg(test)]
+mod status_page_tests {
+    use super::*;
+    use crate::select::{agent_options, build_view, title_status, SelectAction};
+
+    #[test]
+    fn feishu_status_pages_preserve_every_option_in_display_order() {
+        let lang = Lang::En;
+        let snapshot = serde_json::Value::Array(
+            (1..=41)
+                .map(|seq| {
+                    serde_json::json!({
+                        "sessionId": format!("session-{seq}"),
+                        "seq": seq,
+                        "state": if seq % 2 == 0 { "working" } else { "idle" },
+                    })
+                })
+                .collect(),
+        );
+        let options = agent_options(&snapshot, &Default::default(), 0, lang);
+        let title = title_status(lang);
+        let views: Vec<_> = status_pages("feishu", title.clone(), options.clone())
+            .into_iter()
+            .map(|(title, page)| build_view(title, page, SelectAction::Status, lang))
+            .collect();
+        let displayed: Vec<_> = views.iter().flat_map(|view| &view.options).collect();
+        assert_eq!(displayed.len(), 41);
+        assert!(displayed.into_iter().eq(&options));
+        assert_eq!(views.len(), 3);
+        for (index, view) in views.iter().enumerate() {
+            assert_eq!(view.title, format!("{title} ({}/3)", index + 1));
+            assert_eq!(view.options.len(), [20, 20, 1][index]);
+            assert!(view.truncated_note.is_none());
+        }
+    }
 }
 
 #[cfg(test)]

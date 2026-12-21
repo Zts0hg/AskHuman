@@ -875,6 +875,33 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 2);
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn cli_receipt_does_not_retry_plain_text_rejections() {
+        for (status, expected) in [("429 Too Many Requests", 429_u16), ("403 Forbidden", 403)] {
+            let (base_url, requests, server) = mock_server(vec![
+                MockResponse::json(r#"{"code":0,"tenant_access_token":"token","expire":7200}"#),
+                MockResponse {
+                    status,
+                    content_type: "text/plain",
+                    headers: vec![],
+                    body: b"request rejected".to_vec(),
+                },
+                MockResponse::json(r#"{"code":0,"data":{"message_id":"unexpected-retry"}}"#),
+            ])
+            .await;
+            let client = FeishuClient::new(&config(&base_url)).unwrap();
+            let result = client.send_cli_receipt("started").await;
+            // A rejected request leaves the mock waiting for the unused retry response.
+            server.abort();
+            assert_eq!(requests.lock().unwrap().len(), 2, "{status}");
+            assert!(
+                matches!(result, Err(FeishuError::BadResponse { http_status: Some(actual), .. }) if actual == expected),
+                "{status}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn ordinary_text_keeps_single_attempt_delivery() {
         let (base_url, requests, server) = mock_server(vec![

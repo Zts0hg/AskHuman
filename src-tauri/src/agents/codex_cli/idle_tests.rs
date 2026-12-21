@@ -197,6 +197,28 @@ async fn slow_history_skips_missed_slots_and_confirmed_interjection_stops_reads(
     assert_eq!(times, [0, 2500]);
 }
 
+async fn assert_invalid_history_stops_confirmation(invalid: Value) {
+    // A later match must never override a malformed or ambiguous response.
+    let (outcome, times) = replay(vec![invalid, turn(json!([ours()]))], Duration::ZERO).await;
+    assert_eq!(outcome, SubmitOutcome::Unknown);
+    assert_eq!(times, [0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_null_turn_stops_confirmation_immediately() {
+    assert_invalid_history_stops_confirmation(Value::Null).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_array_items_stop_confirmation_immediately() {
+    assert_invalid_history_stops_confirmation(turn(json!(42))).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn duplicate_client_ids_stop_confirmation_immediately() {
+    assert_invalid_history_stops_confirmation(turn(json!([ours(), ours()]))).await;
+}
+
 #[tokio::test]
 async fn a_late_input_needs_one_submission_and_only_reads_after_acknowledgment() {
     let (home, server) = fixture(vec![
@@ -338,7 +360,6 @@ async fn never_retry_or_credit_an_unrelated_or_unproven_start() {
         history(json!([])),
         history(json!([{"type":"userMessage","clientId":"other"}])),
         history(json!([{"type":"userMessage","content":[{"type":"text","text":BODY}]}])),
-        history(json!([ours(), ours()])),
         history(json!([{"type":"agentMessage","text":"prior work"},ours()])),
         history(json!([{"type":"commandExecution"},ours()])),
         stale,
