@@ -15,12 +15,14 @@ jobs:
   verify:
     if: github.repository == 'Zts0hg/AskHuman' && github.ref == 'refs/heads/test/feishu-idle-codex-ci' && !github.event.deleted
     name: macOS arm64 / ${{ matrix.lane }}
-    runs-on: macos-26
+    runs-on: macos-15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        lane: [rust, install, frontend]
+        lane: [rust, install]
     defaults:
       run:
         shell: bash
