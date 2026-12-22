@@ -155,6 +155,12 @@ pub(crate) fn missing_target_fixture(explicit: bool) -> (TempDir, JoinHandle<()>
     (dir, server, SID)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn preflight_fixture() -> (TempDir, JoinHandle<()>, &'static str) {
+    let (dir, server) = fixture(vec![loaded(), metadata(), previous()]);
+    (dir, server, SID)
+}
+
 fn turn(items: Value) -> Value {
     history(items).1["data"][0].take()
 }
@@ -393,7 +399,12 @@ async fn an_enabled_extra_home_can_be_the_only_owner_for_list_and_send() {
 #[tokio::test]
 async fn duplicate_loaded_ids_or_an_unreadable_service_prevent_a_start() {
     for list in [true, false] {
-        for second in [loaded(), ("thread/loaded/list", json!({"data":null}))] {
+        for second in [
+            loaded(),
+            ("thread/loaded/list", json!({"data":null})),
+            ("thread/loaded/list", json!({"data":[" \t"]})),
+            ("thread/loaded/list", json!({"data":[],"nextCursor":" \t"})),
+        ] {
             let (daily, primary) = fixture(vec![loaded()]);
             let (extra, secondary) = fixture(vec![second]);
             let homes = [daily.path().to_owned(), extra.path().to_owned()];
@@ -480,7 +491,7 @@ async fn stale_or_ineligible_threads_are_never_submitted() {
     ));
     check(
         vec![("thread/loaded/list", json!({"data":[]}))],
-        SubmitOutcome::Unloaded,
+        SubmitOutcome::NotListed,
     )
     .await;
     for (field, value) in [
@@ -518,6 +529,14 @@ async fn stale_or_ineligible_threads_are_never_submitted() {
         assert!(matches!(result, Err(reason) if reason == refusal));
         server.await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_blank_session_id_is_rejected_before_opening_a_profile() {
+    assert!(matches!(
+        submit_idle(&[], " \t", BODY, || Ok(())).await,
+        Err(SubmitOutcome::Rejected)
+    ));
 }
 
 #[tokio::test]

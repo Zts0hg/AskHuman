@@ -13,6 +13,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -199,6 +201,9 @@ struct Inner {
     /// Only entries evicted from ordinary history in this daemon run. No transcripts or results.
     #[cfg(target_os = "macos")]
     evicted_codex_cli: HashMap<String, RetiredCodexCli>,
+    // Local to the daemon. Each value lives only for the working report it describes.
+    #[cfg(target_os = "macos")]
+    codex_work: HashMap<String, Arc<AtomicBool>>,
 }
 
 impl Inner {
@@ -995,6 +1000,10 @@ impl AgentRegistry {
                 record.active_turn_id = None;
             }
         }
+        #[cfg(target_os = "macos")]
+        if kind == AgentKind::Codex && event != LifecycleEvent::SessionStart {
+            inner.codex_work.remove(session_id);
+        }
         match event {
             LifecycleEvent::SessionStart => { /* 已确保登记，保持 Idle */ }
             LifecycleEvent::TurnStart => {
@@ -1078,6 +1087,7 @@ impl AgentRegistry {
         #[cfg(target_os = "macos")]
         if kind == AgentKind::Codex {
             inner.evicted_codex_cli.remove(session_id);
+            inner.codex_work.remove(session_id);
         }
         let before = inner.active.len() + inner.ended.len();
         inner
@@ -1206,6 +1216,10 @@ impl AgentRegistry {
         }
         let now = now_secs();
         let mut inner = self.inner.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        if kind == AgentKind::Codex {
+            inner.codex_work.remove(session_id);
+        }
         if let Some(r) = inner
             .active
             .iter_mut()
@@ -1260,6 +1274,10 @@ impl AgentRegistry {
         }
         let now = now_secs();
         let mut inner = self.inner.lock().unwrap();
+        #[cfg(target_os = "macos")]
+        if kind == AgentKind::Codex {
+            inner.codex_work.remove(session_id);
+        }
         let existing = inner
             .active
             .iter()
@@ -2261,6 +2279,19 @@ impl AgentRegistry {
         }))
     }
 
+    /// A shared flag ties Feishu's idle evidence to one working registration. Replacing
+    /// the registration invalidates even a read still in flight within the same second.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn codex_idle_observation(&self, sid: &str) -> Option<Arc<AtomicBool>> {
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.active.iter().any(|r| {
+            r.kind == AgentKind::Codex && r.state == AgentState::Working && r.session_id == sid
+        }) {
+            return None;
+        }
+        Some(inner.codex_work.entry(sid.to_owned()).or_default().clone())
+    }
+
     /// Capture both halves of the Feishu view in one critical section. No profile
     /// or server I/O runs under the registry lock.
     #[cfg(target_os = "macos")]
@@ -2479,6 +2510,10 @@ fn trim_ended(inner: &mut Inner, now_ms: u64) {
 }
 
 fn push_ended(inner: &mut Inner, rec: AgentRecord) {
+    #[cfg(target_os = "macos")]
+    if rec.kind == AgentKind::Codex {
+        inner.codex_work.remove(&rec.session_id);
+    }
     inner.ended.push_back(rec);
     trim_ended(inner, now_secs().saturating_mul(1000));
 }

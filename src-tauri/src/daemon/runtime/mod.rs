@@ -129,12 +129,11 @@ fn idle_exit_due(state: &Arc<ServerState>, timeout: Duration) -> bool {
         && ios_gateway(state).is_none_or(|gateway| {
             gateway.live_watch_count() == 0 && !gateway.has_active_peers_or_pending_pairing()
         })
-        && state
-            .last_active
-            .lock()
-            .map(|t| t.elapsed())
-            .unwrap_or_default()
-            >= timeout
+        // An inbound command can start during the registry and storage checks above.
+        // Recheck activity while holding the timestamp lock used on completion.
+        && state.last_active.lock().is_ok_and(|last| {
+            last.elapsed() >= timeout && state.active.load(Ordering::SeqCst) == 0
+        })
 }
 
 /// 「工作中」兜底超时秒数。默认 `WORKING_BACKSTOP_SECS`（30min），
@@ -422,8 +421,8 @@ struct ServerState {
     /// daemon between them (`docs/specs/daemon-graceful-drain.md` §6).
     restart_hold: restart_guard::HoldState,
     started_at: u64,
-    /// 当前打开的连接数（CLI 提交连接 / GUI 连接 / 控制连接）。用于空闲退出判定：
-    /// 提交连接在请求存续期间保持打开，故人在环里的长等待算「活动」，不会被空闲计时杀掉。
+    /// Connections and in-flight Feishu commands that prevent automatic idle exit.
+    /// A listening IM channel alone contributes nothing to this count.
     active: AtomicUsize,
     last_active: Mutex<Instant>,
     shutdown: tokio::sync::Notify,
@@ -525,7 +524,33 @@ struct GuiFocusEntry {
     working: bool,
 }
 
+/// Unlike an IPC request, an inbound command has no open client connection to count.
+/// Each detached reply takes its own guard before the listener can return.
+#[must_use]
+struct FeishuRequest(Arc<ServerState>);
+
+impl Drop for FeishuRequest {
+    fn drop(&mut self) {
+        self.0.finish_activity();
+    }
+}
+
 impl ServerState {
+    fn begin_feishu_request(self: &Arc<Self>, channel_id: &str) -> Option<FeishuRequest> {
+        if !cfg!(target_os = "macos") || channel_id != "feishu" {
+            return None;
+        }
+        self.active.fetch_add(1, Ordering::SeqCst);
+        Some(FeishuRequest(self.clone()))
+    }
+
+    fn finish_activity(&self) {
+        if let Ok(mut last) = self.last_active.lock() {
+            *last = Instant::now();
+        }
+        self.active.fetch_sub(1, Ordering::SeqCst);
+    }
+
     /// 当前生效配置的快照。启动时 `load()` 初始化、config_watch 变更后刷新（`on_config_changed`），
     /// 密钥已解析。热路径（watch tick、入站消息、卡片回调、提交投放）一律读它，避免每次
     /// 「读盘 + JSON 解析 + macOS 钥匙串 IPC」；代价是配置变更后有 config_watch 去抖窗（~300ms）
@@ -913,9 +938,9 @@ struct PickerEntry {
     /// Stable id of each option (index = button `select:<idx>`): the session id for agent cards, the
     /// project key for project cards, the todo entry id for `TodoRmEntry` cards.
     options: Vec<String>,
-    /// `Msg` / `Todo` cards: the content to send; `MsgCompose`: JSON with the target and the expiry;
-    /// `TodoRmEntry` cards: the project key; `TodoManage` cards: JSON containing the project key;
-    /// always `None` otherwise.
+    /// `Msg` and `Todo` store the content to send. `MsgCompose` stores the target and expiry as JSON.
+    /// `TodoRmEntry` stores the project key and `TodoManage` wraps that key in JSON.
+    /// On macOS, Feishu `Status` pages share a response group ID. Otherwise `None`.
     payload: Option<String>,
     created_at: u64,
     /// 发卡时刻的渠道扰动水位（Unix 毫秒，同 `WatchState::disturb` 量纲）：与当前渠道水位比较判定
@@ -2144,12 +2169,11 @@ async fn handle_conn(stream: Stream, state: Arc<ServerState>) {
         Control::Closed | Control::PassiveClosed => {}
     }
 
-    if !passive {
-        if let Ok(mut t) = state.last_active.lock() {
-            *t = Instant::now();
-        }
+    if passive {
+        state.active.fetch_sub(1, Ordering::SeqCst);
+    } else {
+        state.finish_activity();
     }
-    state.active.fetch_sub(1, Ordering::SeqCst);
 }
 
 /// 控制阶段：处理 Hello / Status / Stop（即时应答）；遇到 Submit / GuiHello 返回以便接管连接。
@@ -6930,6 +6954,51 @@ mod tests {
             );
             quiet_for_an_hour();
             assert!(idle_exit_due(&state, timeout), "{key}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_detached_receipt_holds_idle_exit_until_completion_or_cancellation() {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::test_state(dir.path());
+        state.active.store(0, Ordering::SeqCst);
+        let timeout = Duration::from_secs(60);
+        let expire = || *state.last_active.lock().unwrap() = Instant::now() - timeout;
+        assert!(state.begin_feishu_request("slack").is_none());
+        for cancel in [false, true] {
+            expire();
+            assert!(idle_exit_due(&state, timeout));
+            let command = state.begin_feishu_request("feishu").unwrap();
+            let receipt = state.begin_feishu_request("feishu").unwrap();
+            let (finish, waiting) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::spawn(async move {
+                let _receipt = receipt;
+                waiting.await.unwrap();
+            });
+            drop(command);
+            // The receipt already counts before the executor first polls its task.
+            expire();
+            assert!(!idle_exit_due(&state, timeout));
+            assert_eq!(state.registry.active_count(), 0);
+            assert!(super::replacement_drain_ready(&state));
+            if cancel {
+                task.abort();
+                assert!(task.await.unwrap_err().is_cancelled());
+            } else {
+                finish.send(()).unwrap();
+                task.await.unwrap();
+            }
+            assert!(idle_exit_due(&state, Duration::ZERO));
+            assert!(
+                !idle_exit_due(&state, timeout),
+                "the idle wait starts again"
+            );
+            expire();
+            assert!(idle_exit_due(&state, timeout));
         }
     }
 

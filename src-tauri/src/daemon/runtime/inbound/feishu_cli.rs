@@ -6,31 +6,32 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-fn profile_roots(
-    prepared: Option<PathBuf>,
-    dev: bool,
-    extra: impl FnOnce() -> Vec<PathBuf>,
-) -> Vec<PathBuf> {
+type Homes = Result<Vec<PathBuf>, SubmitOutcome>;
+
+fn profile_roots(prepared: Option<PathBuf>, dev: bool, extra: impl FnOnce() -> Homes) -> Homes {
     if dev {
-        return prepared.into_iter().collect();
+        return Ok(prepared.into_iter().collect());
     }
     let mut roots = vec![crate::paths::codex_dir()];
-    for root in extra() {
+    for root in extra()? {
         if !roots.contains(&root) {
             roots.push(root);
         }
     }
-    roots
+    Ok(roots)
 }
 
-fn homes_for(sid: &str) -> Vec<PathBuf> {
+fn homes_for(sid: &str) -> Homes {
     let prepared = session::for_native(AgentKind::Codex, sid)
         .filter(|p| p.prepared && p.kind == AgentKind::Codex)
         .map(|p| p.directory);
     profile_roots(
         prepared,
         crate::dev_instance::is_dev_instance_context(),
-        || crate::integrations::agent_profiles::codex_roots_for_delivery().unwrap_or_default(),
+        || {
+            crate::integrations::agent_profiles::codex_roots_for_delivery()
+                .map_err(|_| SubmitOutcome::Ambiguous)
+        },
     )
 }
 
@@ -121,6 +122,13 @@ async fn status_with<F: std::future::Future<Output = HashSet<String>>>(
         .into_iter()
         .flatten()
         .filter(|r| r["state"] == "working" && eligible(r));
+    let observations: HashMap<_, _> = working
+        .clone()
+        .filter_map(|r| {
+            let sid = r["sessionId"].as_str()?;
+            Some((sid, state.agents.codex_idle_observation(sid)?))
+        })
+        .collect();
     let mut groups = Candidates::new();
     // System profiles are common to every entry. Dev bindings are per session.
     let system = std::cell::OnceCell::new();
@@ -137,11 +145,26 @@ async fn status_with<F: std::future::Future<Output = HashSet<String>>>(
         } else {
             system.get_or_init(|| homes_for(sid)).clone()
         };
+        let Ok(homes) = homes else { continue };
         if !homes.is_empty() {
             groups.entry(homes).or_default().push(sid.to_owned());
         }
     }
-    let available = lookup(groups).await;
+    let mut available = lookup(groups).await;
+    for (sid, observed) in observations {
+        if available.contains(sid) {
+            if state
+                .agents
+                .codex_idle_observation(sid)
+                .is_some_and(|current| Arc::ptr_eq(&observed, &current))
+                && !waiting(state, sid)
+            {
+                observed.store(true, Ordering::Release);
+            } else {
+                available.remove(sid);
+            }
+        }
+    }
     project(snapshot, retired, &available)
 }
 
@@ -234,7 +257,7 @@ async fn dispatch_in(
     seq: u64,
     body: &str,
     lang: Lang,
-    (claims, profiles): (&Path, impl Fn(&str) -> Vec<PathBuf>),
+    (claims, profiles): (&Path, impl Fn(&str) -> Homes),
 ) -> Handled {
     let still_authorized = || {
         let current = state.config_snapshot();
@@ -279,7 +302,7 @@ async fn dispatch_in(
         if !still_authorized() {
             return Handled::Silent;
         }
-        Handled::Reply(deliver_msg(state, "feishu", sid, body, lang).unwrap_or_else(|s| s))
+        Handled::Reply(deliver_explicit_msg(state, "feishu", sid, body, lang).unwrap_or_else(|s| s))
     };
     let was_working = record["state"] == "working";
     if !eligible(&record) || waiting(state, sid) {
@@ -289,26 +312,42 @@ async fn dispatch_in(
             Handled::Idle(SubmitOutcome::Rejected)
         };
     }
-    let homes = profiles(sid);
+    let homes = match profiles(sid) {
+        Ok(homes) => homes,
+        Err(reason) => return Handled::Idle(reason),
+    };
+    let observed = state.agents.codex_idle_observation(sid);
     let can_start = || {
         let current = target(state, seq).ok_or(SubmitOutcome::Rejected)?;
         if current["sessionId"] != sid
             || !eligible(&current)
             || !cli_target(&current, crate::codex_desktop::queue_send_available)
-            || profiles(sid) != homes
+            || profiles(sid)? != homes
             || waiting(state, sid)
             || !still_authorized()
         {
             return Err(SubmitOutcome::Rejected);
         }
-        check_transition(was_working, current["state"] == "working")
+        let same_work = observed.as_ref().is_some_and(|flag| {
+            state
+                .agents
+                .codex_idle_observation(sid)
+                .is_some_and(|other| Arc::ptr_eq(flag, &other))
+        });
+        check_transition(was_working && same_work, current["state"] == "working")?;
+        if let Some(flag) = &observed {
+            flag.store(true, Ordering::Release);
+        }
+        Ok(())
     };
     let result = match codex_cli::submit_idle(&homes, sid, body, can_start).await {
         Ok(pending) => {
             // Keep submission ordered, but leave the listener free for other commands.
             // Finish the provisional send before delivering the verified result.
             let config = config.clone();
+            let request = state.begin_feishu_request("feishu");
             tokio::spawn(async move {
+                let _request = request;
                 let notice = send_receipt(&config, IdleReceipt::Submitted, lang);
                 let (_, outcome) = tokio::join!(notice, pending.confirm());
                 send_idle_receipt(&config, outcome, lang).await;
@@ -317,17 +356,32 @@ async fn dispatch_in(
         }
         Err(outcome) => outcome,
     };
-    // A working registration needs positive proof of an idle, completed
-    // turn before it can leave the interjection path. Never fall back after
-    // submission or when multiple services could own the target.
-    if (result == SubmitOutcome::Working
-        || (was_working && matches!(result, SubmitOutcome::Unavailable | SubmitOutcome::Unloaded)))
+    // An independent working CLI may never have appeared on a shared service.
+    // A missing service cannot revive an already disproved working registration.
+    let unobserved = was_working
+        && matches!(
+            result,
+            SubmitOutcome::Unavailable | SubmitOutcome::NotListed
+        )
+        && state
+            .agents
+            .codex_idle_observation(sid)
+            .is_some_and(|flag| !flag.load(Ordering::Acquire));
+    if (result == SubmitOutcome::Working || unobserved)
         && target(state, seq)
             .is_some_and(|r| is_cli(&r) && r["sessionId"] == sid && r["state"] == "working")
     {
+        if result == SubmitOutcome::Working {
+            if let Some(flag) = observed {
+                flag.store(false, Ordering::Release);
+            }
+        }
         return working();
     }
-    Handled::Idle(result)
+    Handled::Idle(match result {
+        SubmitOutcome::NotListed => SubmitOutcome::Unloaded,
+        outcome => outcome,
+    })
 }
 
 enum IdleReceipt {
@@ -384,7 +438,7 @@ fn receipt(outcome: SubmitOutcome, lang: Lang) -> String {
         SubmitOutcome::Unknown => ("无法确认消息是否已送达。再次发送前，请先查看原 Codex CLI 会话。", "Delivery could not be confirmed. Check the original Codex CLI conversation before sending again."),
         SubmitOutcome::Unavailable => ("消息未发送，无法连接原 Codex CLI 服务或查询会话。", "Message not sent. The original Codex CLI service could not be reached or queried."),
         SubmitOutcome::Ambiguous => ("消息未发送，无法唯一确定原 Codex CLI 会话所在的服务。", "Message not sent. Could not determine which service owns the original Codex CLI session."),
-        SubmitOutcome::Unloaded => ("消息未发送，原 Codex CLI 会话未加载或不可用。", "Message not sent. The original Codex CLI conversation is unloaded or unavailable."),
+        SubmitOutcome::NotListed | SubmitOutcome::Unloaded => ("消息未发送，原 Codex CLI 会话未加载或不可用。", "Message not sent. The original Codex CLI conversation is unloaded or unavailable."),
         SubmitOutcome::Working | SubmitOutcome::Rejected => ("消息未发送，原 Codex CLI 会话当前无法开启新一轮对话。", "Message not sent. The original Codex CLI conversation cannot start a turn right now."),
     };
     match lang {
@@ -418,7 +472,7 @@ mod tests {
             seq,
             body,
             lang,
-            (claims, |_: &str| Vec::new()),
+            (claims, |_: &str| Ok(Vec::new())),
         )
         .await
     }
@@ -442,7 +496,7 @@ mod tests {
             1,
             "hello",
             Lang::En,
-            (dir.path(), |_: &str| vec![home.path().to_owned()]),
+            (dir.path(), |_: &str| Ok(vec![home.path().to_owned()])),
         )
         .await;
         server.await.unwrap();
@@ -497,7 +551,7 @@ mod tests {
             1,
             "hello",
             Lang::En,
-            (dir.path(), |_: &str| vec![home.path().to_owned()]),
+            (dir.path(), |_: &str| Ok(vec![home.path().to_owned()])),
         )
         .await;
         server.await.unwrap();
@@ -542,6 +596,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_enumeration_at_initial_lookup_or_before_the_write_stops_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::preflight_fixture();
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let failed = || profile_roots(None, false, || Err(SubmitOutcome::Ambiguous));
+        let refused = dispatch_in(
+            &state,
+            &config,
+            &event("initial"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), |_: &str| failed()),
+        )
+        .await;
+        assert!(matches!(refused, Handled::Idle(SubmitOutcome::Ambiguous)));
+
+        let first = std::cell::Cell::new(true);
+        let refused = dispatch_in(
+            &state,
+            &config,
+            &event("changed"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), |_: &str| {
+                if first.replace(false) {
+                    Ok(vec![home.path().to_owned()])
+                } else {
+                    failed()
+                }
+            }),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(refused, Handled::Idle(SubmitOutcome::Ambiguous)));
+        assert_eq!(state.interject.pending_count(sid), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_shared_service_does_not_disable_working_interjections() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::missing_target_fixture(false);
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("independent"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), |_: &str| Ok(vec![home.path().to_owned()])),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(result, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
     async fn a_stale_working_registration_reaches_the_live_idle_thread_once() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
@@ -550,7 +672,7 @@ mod tests {
         state
             .agents
             .upsert_working(AgentKind::Codex, sid, None, None);
-        let profiles = |_: &str| vec![home.path().to_owned()];
+        let profiles = |_: &str| Ok(vec![home.path().to_owned()]);
         let ev = event("stale");
         for _ in 0..2 {
             let result = dispatch_in(
@@ -611,7 +733,9 @@ mod tests {
 
     #[test]
     fn legacy_dev_without_a_binding_cannot_use_the_default_home() {
-        assert!(profile_roots(None, true, || vec!["daily".into()]).is_empty());
+        assert!(profile_roots(None, true, || Ok(vec!["daily".into()]))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -619,8 +743,9 @@ mod tests {
         let daily = crate::paths::codex_dir();
         let extra = daily.join("extra");
         let homes = profile_roots(None, false, || {
-            vec![extra.clone(), daily.clone(), extra.clone()]
-        });
+            Ok(vec![extra.clone(), daily.clone(), extra.clone()])
+        })
+        .unwrap();
         assert_eq!(homes, vec![daily, extra]);
     }
 
@@ -714,10 +839,10 @@ mod tests {
 
     #[test]
     fn no_profile_fallback_for_a_dev_session() {
-        let extra = || -> Vec<PathBuf> { panic!("a test profile must not read any System roots") };
-        assert!(profile_roots(None, true, extra).is_empty());
+        let extra = || -> Homes { panic!("a test profile must not read any System roots") };
+        assert!(profile_roots(None, true, extra).unwrap().is_empty());
         assert_eq!(
-            profile_roots(Some("isolated".into()), true, extra),
+            profile_roots(Some("isolated".into()), true, extra).unwrap(),
             [PathBuf::from("isolated")]
         );
     }

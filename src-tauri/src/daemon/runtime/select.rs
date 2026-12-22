@@ -15,18 +15,35 @@ pub(super) fn register_picker(state: &Arc<ServerState>, entry: PickerEntry) {
         p.kind == PickerKind::MsgCompose
             || now.saturating_sub(p.created_at) < SELECT_PICKER_TTL_SECS
     });
-    let channel = entry.channel.clone();
-    pickers.push(entry);
-    // 每渠道软上限：超出丢最旧（本渠道最靠前的条目）。
-    while pickers.iter().filter(|p| p.channel == channel).count() > SELECT_MAX_PICKERS_PER_CHANNEL {
-        if let Some(pos) = pickers
-            .iter()
-            .position(|p| p.channel == channel && p.kind != PickerKind::MsgCompose)
+    // Feishu sends one /status response at a time. Other pickers can arrive between pages.
+    // Protect the latest successful response until its pages expire or a newer one arrives.
+    let status_group = if cfg!(target_os = "macos") && entry.channel == "feishu" {
+        std::iter::once(&entry)
+            .chain(pickers.iter().rev())
+            .find(|p| p.channel == entry.channel && p.kind == PickerKind::Status)
+            .and_then(|p| p.payload.clone())
+    } else {
+        None
+    };
+    let count = pickers
+        .iter()
+        .filter(|p| p.channel == entry.channel)
+        .count();
+    let mut excess = (count + 1).saturating_sub(SELECT_MAX_PICKERS_PER_CHANNEL);
+    pickers.retain(|p| {
+        if excess == 0
+            || p.channel != entry.channel
+            || p.kind == PickerKind::MsgCompose
+            || (p.kind == PickerKind::Status && status_group.is_some() && p.payload == status_group)
         {
-            pickers.remove(pos);
-        } else {
-            break;
+            return true;
         }
+        excess -= 1;
+        false
+    });
+    // If the protected response fills the channel, still let the new picker take actions.
+    if excess == 0 || is_msg_compose || status_group.is_some() {
+        pickers.push(entry);
     }
     drop(pickers);
     if is_msg_compose {
@@ -263,7 +280,7 @@ pub(super) async fn send_select_card(
 }
 
 /// 组装并发一张 agent 单选卡：空选项 / 非支持渠道（send 失败）→ 返回 false（调用方回文本兜底）。
-/// `payload` 仅 `PickerKind::Msg` 用（待发送内容随卡登记，点「发送」时投递）。
+/// The payload stays in the daemon, including the response ID shared by Feishu status pages.
 #[allow(clippy::too_many_arguments)] // args mirror the picker card fields
 pub(super) async fn send_agent_picker(
     state: &Arc<ServerState>,
@@ -1009,6 +1026,7 @@ pub(super) async fn handle_select_card_action(
         }
         PickerKind::Status => {
             // 单选卡不动：先空 ACK，再回纯文本详情（可继续点其它 agent）。
+            let _request = state.begin_feishu_request(channel_id);
             let _ = ack.send(None);
             let snapshot = status_snapshot(state, channel_id).await;
             let text = status_detail_by_session(&snapshot, &session_id, channel_id, lang);

@@ -496,10 +496,44 @@ pub(crate) fn codex_roots_for_delivery() -> Result<Vec<PathBuf>> {
 
 #[cfg(any(target_os = "macos", test))]
 fn codex_roots_for_delivery_from(path: &Path) -> Result<Vec<PathBuf>> {
-    let store = load_store_from(path).unwrap_or_default();
-    Ok(enabled_profile_paths(store, AgentKind::Codex)
-        .filter(|p| p.is_dir())
-        .collect())
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if truly_missing(path, &error) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    // Deserialize directly so duplicate keys cannot hide an enabled profile.
+    let store: Store = serde_json::from_slice(&bytes)?;
+    if store.version != STORE_VERSION {
+        bail!("unsupported agent profile store version");
+    }
+    // Store defaults a missing profiles field to an empty list for older consumers.
+    // Only an explicit empty array establishes that no other roots were enrolled.
+    if store.profiles.is_empty() {
+        let document: serde_json::Value = serde_json::from_slice(&bytes)?;
+        if !document["profiles"].is_array() {
+            bail!("missing agent profile list");
+        }
+    }
+    let mut roots = Vec::new();
+    for root in enabled_profile_paths(store, AgentKind::Codex) {
+        if !root.is_absolute() || root.components().any(|c| c == Component::ParentDir) {
+            bail!("invalid Codex profile path");
+        }
+        match std::fs::metadata(&root) {
+            Ok(metadata) if metadata.is_dir() => roots.push(root),
+            Ok(_) => bail!("Codex profile path is not a directory"),
+            Err(error) if truly_missing(&root, &error) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(roots)
+}
+
+/// A dangling symlink indicates a broken binding.
+#[cfg(any(target_os = "macos", test))]
+fn truly_missing(path: &Path, error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::NotFound
+        && std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// Return status of all configured extra profiles for `target` relative to `primary_mode`.
@@ -1123,6 +1157,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent-profiles.json");
         assert!(codex_roots_for_delivery_from(&path).unwrap().is_empty());
+        write_delivery_profiles(&path, &[]);
+        assert!(codex_roots_for_delivery_from(&path).unwrap().is_empty());
         let live = dir.path().join("live");
         std::fs::create_dir(&live).unwrap();
         let missing = dir.path().join("missing");
@@ -1151,10 +1187,19 @@ mod tests {
     fn delivery_refuses_a_corrupt_profile_store() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("agent-profiles.json");
-        for invalid in ["{", r#"{"profiles":[{"agent":"codex","enabled":true}]}"#] {
+        for invalid in [
+            "{",
+            r#"{"version":1,"dismissed":[]}"#,
+            r#"{"version":2,"profiles":[]}"#,
+            r#"{"profiles":[],"profiles":[]}"#,
+            r#"{"profiles":[{"agent":"codex","enabled":true}]}"#,
+        ] {
             std::fs::write(&path, invalid).unwrap();
             assert!(codex_roots_for_delivery_from(&path).is_err());
         }
+        std::fs::write(&path, "{}").unwrap();
+        assert!(load_store_from(&path).unwrap().profiles.is_empty());
+        assert!(codex_roots_for_delivery_from(&path).is_err());
     }
 
     #[test]
@@ -1163,10 +1208,28 @@ mod tests {
         let path = dir.path().join("agent-profiles.json");
         let live = dir.path().join("live");
         std::fs::create_dir(&live).unwrap();
-        for invalid in [path.as_path(), Path::new(""), Path::new("relative")] {
+        let parent = live.join("..");
+        for invalid in [
+            path.as_path(),
+            Path::new(""),
+            Path::new("relative"),
+            parent.as_path(),
+        ] {
             write_delivery_profiles(&path, &[("codex", &live, true), ("codex", invalid, true)]);
             assert!(codex_roots_for_delivery_from(&path).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_refuses_dangling_store_and_profile_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("missing"), &link).unwrap();
+        assert!(codex_roots_for_delivery_from(&link).is_err());
+        let path = dir.path().join("agent-profiles.json");
+        write_delivery_profiles(&path, &[("codex", &link, true)]);
+        assert!(codex_roots_for_delivery_from(&path).is_err());
     }
 
     #[cfg(unix)]

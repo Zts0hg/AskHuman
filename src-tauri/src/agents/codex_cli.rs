@@ -6,7 +6,7 @@ mod idle;
 #[cfg(target_os = "macos")]
 pub(crate) use idle::{available_idle, submit_idle, SubmitOutcome};
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) use idle::{idle_target_fixture, missing_target_fixture};
+pub(crate) use idle::{idle_target_fixture, missing_target_fixture, preflight_fixture};
 
 use std::path::Path;
 #[cfg(unix)]
