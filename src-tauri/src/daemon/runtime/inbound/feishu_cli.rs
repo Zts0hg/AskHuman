@@ -111,8 +111,8 @@ pub(super) async fn status(state: &ServerState) -> Value {
 }
 
 type Candidates = HashMap<Vec<PathBuf>, Vec<String>>;
-// A verified idle row retains its working registration check, if there was one.
-type Observations = HashMap<String, Option<u64>>;
+// Revalidate every displayed candidate after the whole batch has finished.
+type Observations = HashMap<String, u64>;
 
 async fn status_with<F: std::future::Future<Output = Observations>>(
     state: &ServerState,
@@ -150,7 +150,7 @@ async fn status_with<F: std::future::Future<Output = Observations>>(
         .into_iter()
         .filter_map(|(sid, check)| {
             if waiting(state, &sid)
-                || check.is_some_and(|id| !state.agents.codex_check_still_idle(&sid, id))
+                || state.agents.codex_check_state(&sid, check) != Some(ThreadState::Idle)
             {
                 return None;
             }
@@ -167,15 +167,12 @@ fn record_status(
     check: Option<u64>,
     status: ThreadState,
 ) {
-    if waiting(state, sid) {
-        return;
-    }
-    if let Some(check) = check {
-        if !state.agents.record_codex_check(sid, check, status) {
-            return;
-        }
-    }
-    if status == ThreadState::Idle {
+    // A new question suppresses display but cannot erase evidence of unload.
+    let Some(check) = check else { return };
+    if state.agents.record_codex_check(sid, check, status)
+        && status == ThreadState::Idle
+        && !waiting(state, sid)
+    {
         available.insert(sid.to_owned(), check);
     }
 }
@@ -235,18 +232,20 @@ fn authorized(event: &Value, config: &AppConfig) -> bool {
 
 /// This decision is made before the only write. It cannot turn a transport
 /// failure or a server rejection into a second attempt.
-fn check_transition(verified_idle: bool, now_working: bool) -> Result<(), SubmitOutcome> {
-    if !verified_idle && now_working {
-        return Err(SubmitOutcome::Working);
+fn check_transition(observed: Option<ThreadState>, now_working: bool) -> Result<(), SubmitOutcome> {
+    match observed {
+        Some(ThreadState::Idle) => Ok(()),
+        Some(ThreadState::Unloaded) => Err(SubmitOutcome::Unloaded),
+        _ if now_working => Err(SubmitOutcome::Working),
+        _ => Err(SubmitOutcome::Rejected),
     }
-    Ok(())
 }
 
 #[test]
 fn a_local_turn_start_before_submission_uses_the_working_path() {
-    assert_eq!(check_transition(false, true), Err(SubmitOutcome::Working));
-    assert_eq!(check_transition(true, true), Ok(()));
-    assert_eq!(check_transition(false, false), Ok(()));
+    assert_eq!(check_transition(None, true), Err(SubmitOutcome::Working));
+    assert_eq!(check_transition(Some(ThreadState::Idle), true), Ok(()));
+    assert_eq!(check_transition(None, false), Err(SubmitOutcome::Rejected));
 }
 
 pub(super) enum Handled {
@@ -338,7 +337,9 @@ async fn dispatch_in(
     let observe = |check: Option<u64>, status| {
         // The read supersedes work reported before it, including during discovery.
         // New work during the read invalidates its check and keeps the working path.
-        let same_work = check.is_some_and(|id| state.agents.record_codex_check(sid, id, status));
+        if let Some(id) = check {
+            state.agents.record_codex_check(sid, id, status);
+        }
         if status != ThreadState::Idle {
             return Ok(());
         }
@@ -353,9 +354,8 @@ async fn dispatch_in(
         {
             return Err(SubmitOutcome::Rejected);
         }
-        let verified =
-            same_work && check.is_some_and(|id| state.agents.codex_check_still_idle(sid, id));
-        check_transition(verified, current["state"] == "working")
+        let observed = check.and_then(|id| state.agents.codex_check_state(sid, id));
+        check_transition(observed, current["state"] == "working")
     };
     let result = match codex_cli::submit_idle(&homes, sid, body, begin, observe).await {
         Ok(pending) => {
@@ -821,6 +821,181 @@ mod tests {
         assert_eq!(state.interject.pending_count(sid), 0);
         assert!(matches!(result, Handled::Silent));
         server.await.unwrap();
+    }
+
+    fn retire(state: &ServerState, sid: &str) {
+        state.agents.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnEnd,
+            sid,
+            None,
+            None,
+            now_secs() - 7200,
+        );
+        assert!(state.agents.ttl_sweep());
+        assert_eq!(target(state, 1).unwrap()["state"], "ended");
+    }
+
+    #[tokio::test]
+    async fn a_retired_thread_can_receive_a_fresh_numbered_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid, body) = codex_cli::idle_target_fixture();
+        retire(&state, sid);
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("retired"),
+            1,
+            body,
+            Lang::En,
+            (dir.path(), |_: &str| Ok(vec![home.path().to_owned()])),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(result, Handled::Silent));
+        assert_eq!(state.interject.pending_count(sid), 0);
+    }
+
+    #[tokio::test]
+    async fn a_card_unload_prevents_a_retired_thread_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::preflight_fixture();
+        retire(&state, sid);
+        let first = std::cell::Cell::new(true);
+        let profiles = |_: &str| {
+            if !first.replace(false) {
+                observed(
+                    &state,
+                    sid,
+                    state.agents.begin_codex_check(sid),
+                    ThreadState::Unloaded,
+                );
+            }
+            Ok(vec![home.path().to_owned()])
+        };
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("retired-unload"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), profiles),
+        )
+        .await;
+        server.await.unwrap();
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unloaded)));
+    }
+
+    #[tokio::test]
+    async fn retired_idle_projection_cannot_outlive_new_work_or_unload() {
+        for new_work in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let sid = "retired";
+            retire(&state, sid);
+            let view = status_with(&state, |_| async {
+                let idle = observed(
+                    &state,
+                    sid,
+                    state.agents.begin_codex_check(sid),
+                    ThreadState::Idle,
+                );
+                assert!(idle.contains_key(sid));
+                if new_work {
+                    state
+                        .agents
+                        .upsert_working(AgentKind::Codex, sid, None, None);
+                } else {
+                    observed(
+                        &state,
+                        sid,
+                        state.agents.begin_codex_check(sid),
+                        ThreadState::Unloaded,
+                    );
+                }
+                idle
+            })
+            .await;
+            assert_ne!(view[0]["state"], "idle");
+        }
+    }
+
+    async fn observe_while_waiting(status: ThreadState) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "waiting";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let task: TaskRequest = serde_json::from_value(json!({
+            "message": {"text":"Test question","files":[]},
+            "questions":[{"message":"Continue?","predefinedOptions":[]}],
+            "isMarkdown":true,"source":"Codex","lang":"en","project":"/tmp/project",
+            "agentKind":"codex","agentSessionId":sid
+        }))
+        .unwrap();
+        let view = status_with(&state, |_| async {
+            let check = state.agents.begin_codex_check(sid);
+            let (entry, _rx) = state.registry.create(task, None);
+            assert!(state.registry.waiting_for_session(sid));
+            let rows = observed(&state, sid, check, status);
+            assert!(state.registry.waiting_for_session(sid));
+            assert!(rows.is_empty());
+            state.registry.remove(&entry.request_id);
+            rows
+        })
+        .await;
+        assert_eq!(view[0]["state"], "working");
+        assert!(!state.registry.waiting_for_session(sid));
+        let result = dispatch(
+            &state,
+            &config,
+            &event("after-wait"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unavailable)));
+        state.agents.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnStart,
+            sid,
+            None,
+            None,
+            now_secs(),
+        );
+        let fresh = dispatch(
+            &state,
+            &config,
+            &event("fresh-work"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(matches!(fresh, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pending_request_does_not_hide_an_unload() {
+        observe_while_waiting(ThreadState::Unloaded).await;
+    }
+
+    #[tokio::test]
+    async fn a_pending_request_does_not_hide_a_finished_turn() {
+        observe_while_waiting(ThreadState::Idle).await;
     }
 
     #[tokio::test]
