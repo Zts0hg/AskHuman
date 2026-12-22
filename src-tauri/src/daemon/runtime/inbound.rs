@@ -734,9 +734,24 @@ fn deliver_msg_with_receipt(
         });
         return Ok(crate::i18n::tr(lang, "autoChannel.msgSubmitting").into());
     }
-    let n = state
-        .interject
-        .append(session_id, content, Vec::new(), Some(channel_id));
+    let append = || {
+        state
+            .interject
+            .append(session_id, content, Vec::new(), Some(channel_id))
+    };
+    #[cfg(target_os = "macos")]
+    let n = if receipt_request.is_some()
+        && feishu_cli::cli_target(record, crate::codex_desktop::queue_send_available)
+    {
+        state
+            .agents
+            .with_codex_work(session_id, append)
+            .map_err(|status| feishu_cli::work_refusal(status, lang))?
+    } else {
+        append()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let n = append();
     state.interject.persist();
     broadcast_agents_state(state);
     Ok(if n == 0 {

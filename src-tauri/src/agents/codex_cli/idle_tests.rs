@@ -1,5 +1,6 @@
 use super::*;
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
 use tempfile::TempDir;
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
@@ -8,6 +9,41 @@ use tokio_tungstenite::tungstenite::Message;
 const BODY: &str = "Continue\n\n下一步";
 const SID: &str = "cli";
 type Step = (&'static str, Value);
+
+async fn inspect_threads(homes: &[PathBuf], ids: &[String]) -> HashMap<String, ThreadState> {
+    let mut result = HashMap::new();
+    super::inspect_threads(
+        homes,
+        ids,
+        |_| (),
+        |sid, (), status| {
+            result.insert(sid.to_owned(), status);
+        },
+    )
+    .await;
+    result
+}
+
+async fn submit_idle(
+    homes: &[PathBuf],
+    sid: &str,
+    body: &str,
+    still_allowed: impl FnOnce() -> Result<(), SubmitOutcome>,
+) -> Result<Confirmation, SubmitOutcome> {
+    super::submit_idle(
+        homes,
+        sid,
+        body,
+        || (),
+        |(), state| {
+            if state == ThreadState::Idle {
+                still_allowed()?;
+            }
+            Ok(())
+        },
+    )
+    .await
+}
 
 fn loaded() -> Step {
     (

@@ -40,7 +40,7 @@ fn is_cli(record: &Value) -> bool {
 }
 
 // Queue-only Desktop installations may not have supplied a display marker.
-fn cli_target(record: &Value, desktop_queue: impl FnOnce(&str) -> bool) -> bool {
+pub(super) fn cli_target(record: &Value, desktop_queue: impl FnOnce(&str) -> bool) -> bool {
     is_cli(record) && !record["sessionId"].as_str().is_some_and(desktop_queue)
 }
 
@@ -107,11 +107,12 @@ fn project(mut snapshot: Value, retired: Vec<Value>, available: &HashSet<String>
 }
 
 pub(super) async fn status(state: &ServerState) -> Value {
-    status_with(state, lookup).await
+    status_with(state, |groups| lookup(state, groups)).await
 }
 
 type Candidates = HashMap<Vec<PathBuf>, Vec<String>>;
-type Observations = HashMap<String, ThreadState>;
+// A verified idle row retains its working registration check, if there was one.
+type Observations = HashMap<String, Option<u64>>;
 
 async fn status_with<F: std::future::Future<Output = Observations>>(
     state: &ServerState,
@@ -123,13 +124,6 @@ async fn status_with<F: std::future::Future<Output = Observations>>(
         .into_iter()
         .flatten()
         .filter(|r| r["state"] == "working" && eligible(r));
-    let observations: HashMap<_, _> = working
-        .clone()
-        .filter_map(|r| {
-            let sid = r["sessionId"].as_str()?;
-            Some((sid, state.agents.begin_codex_check(sid)?))
-        })
-        .collect();
     let mut groups = Candidates::new();
     // System profiles are common to every entry. Dev bindings are per session.
     let system = std::cell::OnceCell::new();
@@ -151,26 +145,53 @@ async fn status_with<F: std::future::Future<Output = Observations>>(
             groups.entry(homes).or_default().push(sid.to_owned());
         }
     }
-    let mut available = HashSet::new();
-    for (sid, status) in lookup(groups).await {
-        if let Some(&check) = observations.get(sid.as_str()) {
-            if waiting(state, &sid) || !state.agents.record_codex_check(&sid, check, status) {
-                continue;
+    let available = lookup(groups)
+        .await
+        .into_iter()
+        .filter_map(|(sid, check)| {
+            if waiting(state, &sid)
+                || check.is_some_and(|id| !state.agents.codex_check_still_idle(&sid, id))
+            {
+                return None;
             }
-        }
-        if status == ThreadState::Idle {
-            available.insert(sid);
-        }
-    }
+            Some(sid)
+        })
+        .collect();
     project(snapshot, retired, &available)
 }
 
-async fn lookup(groups: Candidates) -> Observations {
-    let mut states = Observations::new();
-    for (homes, ids) in groups {
-        states.extend(codex_cli::inspect_threads(&homes, &ids).await);
+fn record_status(
+    state: &ServerState,
+    available: &mut Observations,
+    sid: &str,
+    check: Option<u64>,
+    status: ThreadState,
+) {
+    if waiting(state, sid) {
+        return;
     }
-    states
+    if let Some(check) = check {
+        if !state.agents.record_codex_check(sid, check, status) {
+            return;
+        }
+    }
+    if status == ThreadState::Idle {
+        available.insert(sid.to_owned(), check);
+    }
+}
+
+async fn lookup(state: &ServerState, groups: Candidates) -> Observations {
+    let mut idle = Observations::new();
+    for (homes, ids) in groups {
+        codex_cli::inspect_threads(
+            &homes,
+            &ids,
+            |sid| state.agents.begin_codex_check(sid),
+            |sid, check, status| record_status(state, &mut idle, sid, check, status),
+        )
+        .await;
+    }
+    idle
 }
 
 fn marker(root: &Path, app: &str, sender: &str, id: &str) -> PathBuf {
@@ -214,8 +235,8 @@ fn authorized(event: &Value, config: &AppConfig) -> bool {
 
 /// This decision is made before the only write. It cannot turn a transport
 /// failure or a server rejection into a second attempt.
-fn check_transition(was_working: bool, now_working: bool) -> Result<(), SubmitOutcome> {
-    if !was_working && now_working {
+fn check_transition(verified_idle: bool, now_working: bool) -> Result<(), SubmitOutcome> {
+    if !verified_idle && now_working {
         return Err(SubmitOutcome::Working);
     }
     Ok(())
@@ -313,17 +334,16 @@ async fn dispatch_in(
         Ok(homes) => homes,
         Err(reason) => return Handled::Idle(reason),
     };
-    let observed = state.agents.begin_codex_check(sid);
-    let can_start = || {
+    let begin = || state.agents.begin_codex_check(sid);
+    let observe = |check: Option<u64>, status| {
+        // The read supersedes work reported before it, including during discovery.
+        // New work during the read invalidates its check and keeps the working path.
+        let same_work = check.is_some_and(|id| state.agents.record_codex_check(sid, id, status));
+        if status != ThreadState::Idle {
+            return Ok(());
+        }
         let current_homes = profiles(sid);
-        let current = target(state, seq);
-        // Keep preflight evidence even if the last profile or permission check fails.
-        let same_work = observed.is_some_and(|check| {
-            state
-                .agents
-                .record_codex_check(sid, check, ThreadState::Idle)
-        });
-        let current = current.ok_or(SubmitOutcome::Rejected)?;
+        let current = target(state, seq).ok_or(SubmitOutcome::Rejected)?;
         if current["sessionId"] != sid
             || !eligible(&current)
             || !cli_target(&current, crate::codex_desktop::queue_send_available)
@@ -333,9 +353,11 @@ async fn dispatch_in(
         {
             return Err(SubmitOutcome::Rejected);
         }
-        check_transition(was_working && same_work, current["state"] == "working")
+        let verified =
+            same_work && check.is_some_and(|id| state.agents.codex_check_still_idle(sid, id));
+        check_transition(verified, current["state"] == "working")
     };
-    let result = match codex_cli::submit_idle(&homes, sid, body, can_start).await {
+    let result = match codex_cli::submit_idle(&homes, sid, body, begin, observe).await {
         Ok(pending) => {
             // Keep submission ordered, but leave the listener free for other commands.
             // Finish the provisional send before delivering the verified result.
@@ -351,21 +373,6 @@ async fn dispatch_in(
         }
         Err(outcome) => outcome,
     };
-    if let Some(check) = observed {
-        match result {
-            SubmitOutcome::Unloaded => {
-                state
-                    .agents
-                    .record_codex_check(sid, check, ThreadState::Unloaded);
-            }
-            SubmitOutcome::Working => {
-                state
-                    .agents
-                    .record_codex_check(sid, check, ThreadState::Working);
-            }
-            _ => {}
-        }
-    }
     // An independent working CLI may never have appeared on a shared service.
     // A missing service cannot revive an already disproved working registration.
     let unobserved = was_working
@@ -373,12 +380,20 @@ async fn dispatch_in(
             result,
             SubmitOutcome::Unavailable | SubmitOutcome::NotListed
         );
-    if (result == SubmitOutcome::Working || unobserved)
-        && state.agents.codex_work_possible(sid)
-        && target(state, seq)
-            .is_some_and(|r| is_cli(&r) && r["sessionId"] == sid && r["state"] == "working")
-    {
-        return working();
+    if result == SubmitOutcome::Working || unobserved {
+        match state.agents.with_codex_work(sid, || ()) {
+            Ok(())
+                if target(state, seq).is_some_and(|r| {
+                    is_cli(&r) && r["sessionId"] == sid && r["state"] == "working"
+                }) =>
+            {
+                return working();
+            }
+            Err(ThreadState::Unloaded) if result == SubmitOutcome::Working => {
+                return Handled::Idle(SubmitOutcome::Unloaded);
+            }
+            _ => {}
+        }
     }
     Handled::Idle(match result {
         SubmitOutcome::NotListed => SubmitOutcome::Unloaded,
@@ -433,6 +448,14 @@ async fn send_receipt(config: &AppConfig, stage: IdleReceipt, lang: Lang) {
     ));
 }
 
+pub(super) fn work_refusal(state: ThreadState, lang: Lang) -> String {
+    let reason = match state {
+        ThreadState::Unloaded => SubmitOutcome::Unloaded,
+        _ => SubmitOutcome::Rejected,
+    };
+    receipt(reason, lang)
+}
+
 fn receipt(outcome: SubmitOutcome, lang: Lang) -> String {
     let (zh, en) = match outcome {
         SubmitOutcome::Started => ("消息已在原 Codex CLI 会话中开启新一轮对话。", "Your message started a new turn in the original Codex CLI conversation."),
@@ -479,6 +502,17 @@ mod tests {
         .await
     }
 
+    fn observed(
+        state: &ServerState,
+        sid: &str,
+        check: Option<u64>,
+        status: ThreadState,
+    ) -> Observations {
+        let mut idle = Observations::new();
+        record_status(state, &mut idle, sid, check, status);
+        idle
+    }
+
     #[tokio::test]
     async fn losing_a_verified_idle_thread_does_not_enqueue_against_a_stale_label() {
         let dir = tempfile::tempdir().unwrap();
@@ -489,7 +523,8 @@ mod tests {
             .agents
             .upsert_working(AgentKind::Codex, sid, None, None);
         let view = status_with(&state, |_| async {
-            HashMap::from([(sid.to_owned(), ThreadState::Idle)])
+            let check = state.agents.begin_codex_check(sid);
+            observed(&state, sid, check, ThreadState::Idle)
         })
         .await;
         assert_eq!(view[0]["state"], "idle");
@@ -574,7 +609,7 @@ mod tests {
             .upsert_working(AgentKind::Codex, sid, None, None);
         if status_first {
             let groups = HashMap::from([(vec![home.path().to_owned()], vec![sid.to_owned()])]);
-            status_with(&state, |_| lookup(groups)).await;
+            status_with(&state, |_| lookup(&state, groups)).await;
         } else {
             let result = dispatch_in(
                 &state,
@@ -661,7 +696,7 @@ mod tests {
         let (home, server) = codex_cli::paused_unload_fixture(&ids, barrier.clone());
         let groups =
             HashMap::from([(vec![home.path().to_owned()], ids.map(String::from).to_vec())]);
-        let view = status_with(&state, |_| lookup(groups));
+        let view = status_with(&state, |_| lookup(&state, groups));
         let message = event("offline");
         let offline = || dispatch(&state, &config, &message, 1, "hello", Lang::En, dir.path());
         let during = async {
@@ -670,7 +705,7 @@ mod tests {
                 let (active, service, _) = codex_cli::active_target_fixture();
                 let concurrent =
                     HashMap::from([(vec![active.path().to_owned()], vec![sid.to_owned()])]);
-                status_with(&state, |_| lookup(concurrent)).await;
+                status_with(&state, |_| lookup(&state, concurrent)).await;
                 service.await.unwrap();
                 None
             } else {
@@ -724,7 +759,7 @@ mod tests {
             barrier.wait().await;
             let (active, service, _) = codex_cli::active_target_fixture();
             let groups = HashMap::from([(vec![active.path().to_owned()], vec![sid.to_owned()])]);
-            status_with(&state, |_| lookup(groups)).await;
+            status_with(&state, |_| lookup(&state, groups)).await;
             service.await.unwrap();
             barrier.wait().await;
         };
@@ -789,6 +824,122 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_newer_unload_overrides_an_idle_send_before_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::preflight_fixture();
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let first = std::cell::Cell::new(true);
+        let profiles = |_: &str| {
+            if !first.replace(false) {
+                let check = state.agents.begin_codex_check(sid).unwrap();
+                assert!(state
+                    .agents
+                    .record_codex_check(sid, check, ThreadState::Unloaded));
+            }
+            Ok(vec![home.path().to_owned()])
+        };
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("unload"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), profiles),
+        )
+        .await;
+        server.await.unwrap();
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unloaded)));
+    }
+
+    #[tokio::test]
+    async fn explicit_feishu_interjection_rechecks_the_work_record_at_enqueue() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let sid = "stale";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        assert!(state.agents.with_codex_work(sid, || ()).is_ok());
+        let check = state.agents.begin_codex_check(sid).unwrap();
+        assert!(state
+            .agents
+            .record_codex_check(sid, check, ThreadState::Unloaded));
+        let result = deliver_explicit_msg(&state, "feishu", sid, "hello", Lang::En);
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert_eq!(result, Err(receipt(SubmitOutcome::Unloaded, Lang::En)));
+    }
+
+    #[tokio::test]
+    async fn work_after_a_finished_read_keeps_the_existing_interjection_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::preflight_fixture();
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let first = std::cell::Cell::new(true);
+        let profiles = |_: &str| {
+            if !first.replace(false) {
+                state.agents.apply_event(
+                    AgentKind::Codex,
+                    LifecycleEvent::TurnStart,
+                    sid,
+                    None,
+                    None,
+                    now_secs(),
+                );
+            }
+            Ok(vec![home.path().to_owned()])
+        };
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("fresh-work"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), profiles),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(result, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
+    async fn an_early_idle_row_is_rechecked_before_displaying_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let sid = "stale";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let view = status_with(&state, |_| async {
+            let idle = observed(
+                &state,
+                sid,
+                state.agents.begin_codex_check(sid),
+                ThreadState::Idle,
+            );
+            assert!(idle.contains_key(sid));
+            let newer = state.agents.begin_codex_check(sid).unwrap();
+            assert!(state
+                .agents
+                .record_codex_check(sid, newer, ThreadState::Working));
+            idle
+        })
+        .await;
+        assert_eq!(view[0]["state"], "working");
+    }
+
+    #[tokio::test]
     async fn a_live_active_observation_supersedes_an_older_status_read() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
@@ -799,9 +950,10 @@ mod tests {
             .upsert_working(AgentKind::Codex, sid, None, None);
         let groups = HashMap::from([(vec![home.path().to_owned()], vec![sid.to_owned()])]);
         let older = status_with(&state, |_| async {
-            let active = status_with(&state, |_| lookup(groups)).await;
+            let check = state.agents.begin_codex_check(sid);
+            let active = status_with(&state, |_| lookup(&state, groups)).await;
             assert_eq!(active[0]["state"], "working");
-            HashMap::from([(sid.to_owned(), ThreadState::Idle)])
+            observed(&state, sid, check, ThreadState::Idle)
         })
         .await;
         server.await.unwrap();
@@ -831,11 +983,12 @@ mod tests {
                 .agents
                 .upsert_working(AgentKind::Codex, sid, None, None);
             status_with(&state, |_| async {
+                let older = state.agents.begin_codex_check(sid);
                 status_with(&state, |_| async {
-                    HashMap::from([(sid.to_owned(), status)])
+                    observed(&state, sid, state.agents.begin_codex_check(sid), status)
                 })
                 .await;
-                HashMap::from([(sid.to_owned(), ThreadState::Working)])
+                observed(&state, sid, older, ThreadState::Working)
             })
             .await;
             let result = dispatch(
@@ -863,6 +1016,7 @@ mod tests {
             .agents
             .upsert_working(AgentKind::Codex, sid, None, None);
         let view = status_with(&state, |_| async {
+            let check = state.agents.begin_codex_check(sid);
             state.agents.apply_event(
                 AgentKind::Codex,
                 LifecycleEvent::TurnStart,
@@ -871,7 +1025,7 @@ mod tests {
                 None,
                 now_secs(),
             );
-            HashMap::from([(sid.to_owned(), ThreadState::Idle)])
+            observed(&state, sid, check, ThreadState::Idle)
         })
         .await;
         assert_eq!(view[0]["state"], "working");

@@ -2321,14 +2321,38 @@ impl AgentRegistry {
         *current == state
     }
 
+    /// Admit an interjection against the same working record as the final check.
+    /// The caller may only append in memory. Persistence and broadcasts follow
+    /// after releasing the registry lock.
     #[cfg(target_os = "macos")]
-    pub(crate) fn codex_work_possible(&self, sid: &str) -> bool {
+    pub(crate) fn with_codex_work<T>(
+        &self,
+        sid: &str,
+        append: impl FnOnce() -> T,
+    ) -> Result<T, ThreadState> {
+        let inner = self.inner.lock().unwrap();
+        if let Some((_, status)) = inner.codex_work.get(sid) {
+            if *status != ThreadState::Working {
+                return Err(*status);
+            }
+        }
+        if !inner.active.iter().any(|r| {
+            r.kind == AgentKind::Codex && r.state == AgentState::Working && r.session_id == sid
+        }) {
+            return Err(ThreadState::Idle);
+        }
+        Ok(append())
+    }
+
+    /// Earlier rows may have changed while the rest of a status page was read.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn codex_check_still_idle(&self, sid: &str, check: u64) -> bool {
         self.inner
             .lock()
             .unwrap()
             .codex_work
             .get(sid)
-            .is_none_or(|(_, state)| *state == ThreadState::Working)
+            .is_some_and(|(last, state)| *last >= check && *state == ThreadState::Idle)
     }
 
     /// Capture both halves of the Feishu view in one critical section. No profile
@@ -3011,10 +3035,10 @@ mod tests {
         for turn in [Some("prior".to_owned()), None] {
             late.turn_id = turn;
             apply(LifecycleEvent::Activity, &late);
-            assert!(!r.codex_work_possible(sid));
+            assert!(r.with_codex_work(sid, || ()).is_err());
         }
         assert!(apply(LifecycleEvent::TurnStart, &observed("new", None)).accepted);
-        assert!(r.codex_work_possible(sid));
+        assert!(r.with_codex_work(sid, || ()).is_ok());
         assert!(!r.record_codex_check(sid, check, ThreadState::Idle));
     }
 
