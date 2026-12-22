@@ -467,18 +467,39 @@ fn discover_isolated_homes_in(home: &Path, store: &Store) -> Vec<DiscoveredProfi
     discovered
 }
 
+fn enabled_profile_paths(store: Store, kind: AgentKind) -> impl Iterator<Item = PathBuf> {
+    store
+        .profiles
+        .into_iter()
+        .filter(move |p| p.enabled && p.agent == kind.as_str())
+        .map(|p| PathBuf::from(p.root))
+}
+
 /// Enabled extra profile roots for `kind` (empty when inside a Dev test profile).
 pub fn enabled_roots(kind: AgentKind) -> Vec<PathBuf> {
     if dev_isolated(kind) {
         return Vec::new();
     }
-    load_store_lenient()
-        .profiles
-        .into_iter()
-        .filter(|p| p.enabled && p.agent == kind.as_str())
-        .map(|p| PathBuf::from(p.root))
+    enabled_profile_paths(load_store_lenient(), kind)
         .filter(|p| p.is_dir())
         .collect()
+}
+
+/// Extra System roots to check for ownership before delivering a Feishu input.
+#[cfg(target_os = "macos")]
+pub(crate) fn codex_roots_for_delivery() -> Result<Vec<PathBuf>> {
+    if crate::dev_instance::is_dev_instance_context() || dev_isolated(AgentKind::Codex) {
+        return Ok(Vec::new());
+    }
+    codex_roots_for_delivery_from(&paths::agent_profiles_file())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn codex_roots_for_delivery_from(path: &Path) -> Result<Vec<PathBuf>> {
+    let store = load_store_from(path).unwrap_or_default();
+    Ok(enabled_profile_paths(store, AgentKind::Codex)
+        .filter(|p| p.is_dir())
+        .collect())
 }
 
 /// Return status of all configured extra profiles for `target` relative to `primary_mode`.
@@ -1081,6 +1102,84 @@ pub fn reveal(target: AgentTarget, id_or_path: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write_delivery_profiles(path: &Path, roots: &[(&str, &Path, bool)]) {
+        let profiles = roots
+            .iter()
+            .enumerate()
+            .map(|(i, (agent, root, enabled))| {
+                serde_json::json!({
+                    "id": format!("profile-{i}"), "agent": agent, "root": root,
+                    "label": "Extra", "source": "manual", "enabled": enabled
+                })
+            })
+            .collect::<Vec<_>>();
+        let store = serde_json::json!({"version": 1, "profiles": profiles});
+        std::fs::write(path, store.to_string()).unwrap();
+    }
+
+    #[test]
+    fn delivery_skips_absent_profiles_and_checks_only_enabled_codex_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-profiles.json");
+        assert!(codex_roots_for_delivery_from(&path).unwrap().is_empty());
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        let missing = dir.path().join("missing");
+        write_delivery_profiles(
+            &path,
+            &[
+                ("codex", &live, true),
+                ("codex", &missing, true),
+                ("codex", &path, false),
+                ("claude", &path, true),
+            ],
+        );
+        assert_eq!(codex_roots_for_delivery_from(&path).unwrap(), [live]);
+        assert!(!missing.exists());
+    }
+
+    #[test]
+    fn delivery_refuses_an_unreadable_profile_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-profiles.json");
+        std::fs::create_dir(&path).unwrap();
+        assert!(codex_roots_for_delivery_from(&path).is_err());
+    }
+
+    #[test]
+    fn delivery_refuses_a_corrupt_profile_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-profiles.json");
+        for invalid in ["{", r#"{"profiles":[{"agent":"codex","enabled":true}]}"#] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(codex_roots_for_delivery_from(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn delivery_refuses_malformed_enabled_roots_instead_of_returning_a_partial_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-profiles.json");
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        for invalid in [path.as_path(), Path::new(""), Path::new("relative")] {
+            write_delivery_profiles(&path, &[("codex", &live, true), ("codex", invalid, true)]);
+            assert!(codex_roots_for_delivery_from(&path).is_err());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn delivery_refuses_an_enabled_root_whose_metadata_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent-profiles.json");
+        let root = dir.path().join("loop");
+        // A symlink loop fails even when the test runner can bypass file permissions.
+        std::os::unix::fs::symlink(&root, &root).unwrap();
+        write_delivery_profiles(&path, &[("codex", &root, true)]);
+        assert!(codex_roots_for_delivery_from(&path).is_err());
+    }
 
     #[test]
     fn profile_id_is_stable_and_filename_safe() {

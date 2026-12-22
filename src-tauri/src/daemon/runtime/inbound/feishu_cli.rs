@@ -30,7 +30,7 @@ fn homes_for(sid: &str) -> Vec<PathBuf> {
     profile_roots(
         prepared,
         crate::dev_instance::is_dev_instance_context(),
-        || crate::integrations::agent_profiles::enabled_roots(AgentKind::Codex),
+        || crate::integrations::agent_profiles::codex_roots_for_delivery().unwrap_or_default(),
     )
 }
 
@@ -421,6 +421,124 @@ mod tests {
             (claims, |_: &str| Vec::new()),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn losing_a_verified_idle_thread_does_not_enqueue_against_a_stale_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::missing_target_fixture(false);
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let view = status_with(&state, |_| async { HashSet::from([sid.to_owned()]) }).await;
+        assert_eq!(view[0]["state"], "idle");
+        assert_eq!(state.agents.snapshot()[0]["state"], "working");
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("lost"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), |_: &str| vec![home.path().to_owned()]),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unloaded)));
+        let unavailable = dispatch(
+            &state,
+            &config,
+            &event("offline"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(matches!(
+            unavailable,
+            Handled::Idle(SubmitOutcome::Unavailable)
+        ));
+        assert_eq!(state.interject.pending_count(sid), 0);
+
+        // A fresh working report, even within the same second, supersedes the observation.
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let current = dispatch(
+            &state,
+            &config,
+            &event("active"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(matches!(current, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_not_loaded_never_falls_through_to_a_working_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::missing_target_fixture(true);
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("unloaded"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), |_: &str| vec![home.path().to_owned()]),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unloaded)));
+        assert_eq!(state.interject.pending_count(sid), 0);
+    }
+
+    #[tokio::test]
+    async fn a_work_signal_during_status_invalidates_the_idle_observation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "new-work";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let view = status_with(&state, |_| async {
+            state.agents.apply_event(
+                AgentKind::Codex,
+                LifecycleEvent::TurnStart,
+                sid,
+                None,
+                None,
+                now_secs(),
+            );
+            HashSet::from([sid.to_owned()])
+        })
+        .await;
+        assert_eq!(view[0]["state"], "working");
+        let result = dispatch(
+            &state,
+            &config,
+            &event("fresh"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(matches!(result, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 1);
     }
 
     #[tokio::test]

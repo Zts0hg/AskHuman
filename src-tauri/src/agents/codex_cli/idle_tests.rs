@@ -139,6 +139,22 @@ pub(crate) fn idle_target_fixture() -> (TempDir, JoinHandle<()>, &'static str, &
     (dir, server, SID, BODY)
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn missing_target_fixture(explicit: bool) -> (TempDir, JoinHandle<()>, &'static str) {
+    let steps = if explicit {
+        let mut target = metadata();
+        target.1["thread"]["status"]["type"] = json!("notLoaded");
+        vec![loaded(), target]
+    } else {
+        vec![(
+            "thread/loaded/list",
+            json!({"data":["another"],"nextCursor":null}),
+        )]
+    };
+    let (dir, server) = fixture(steps);
+    (dir, server, SID)
+}
+
 fn turn(items: Value) -> Value {
     history(items).1["data"][0].take()
 }
@@ -234,9 +250,40 @@ async fn duplicate_client_ids_stop_confirmation_immediately() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn invalid_turn_status_neither_proves_delivery_nor_permits_another_read() {
+    for items in [json!([ours()]), json!([])] {
+        let mut invalid = turn(items);
+        invalid.as_object_mut().unwrap().remove("status");
+        assert_invalid_history_stops_confirmation(invalid.clone()).await;
+        for status in [json!(42), Value::Null, json!("queued")] {
+            invalid["status"] = status;
+            assert_invalid_history_stops_confirmation(invalid.clone()).await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn valid_turn_status_allows_immediate_or_delayed_input_evidence() {
+    for status in ["inProgress", "completed", "failed", "interrupted"] {
+        let mut proof = turn(json!([ours()]));
+        proof["status"] = json!(status);
+        let (outcome, times) = replay(vec![proof.clone()], Duration::ZERO).await;
+        assert_eq!(outcome, SubmitOutcome::Started);
+        assert_eq!(times, [0]);
+
+        let mut pending = turn(json!([]));
+        pending["status"] = json!(status);
+        let (outcome, times) = replay(vec![pending, proof], Duration::ZERO).await;
+        assert_eq!(outcome, SubmitOutcome::Started);
+        assert_eq!(times, [0, 250]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn malformed_turn_fields_or_items_invalidate_the_entire_read() {
     for (field, value) in [
         ("id", json!("")),
+        ("id", json!(" \t")),
         ("id", json!(42)),
         ("itemsView", Value::Null),
         ("itemsView", json!("invalid")),
@@ -251,6 +298,8 @@ async fn malformed_turn_fields_or_items_invalidate_the_entire_read() {
         json!({}),
         json!({"type":""}),
         json!({"type":"userMessage","clientId":42}),
+        json!({"type":"userMessage","clientId":""}),
+        json!({"type":"userMessage","clientId":" \t"}),
     ] {
         assert_invalid_history_stops_confirmation(turn(json!([ours(), invalid]))).await;
     }
@@ -468,6 +517,28 @@ async fn stale_or_ineligible_threads_are_never_submitted() {
         let result = submit_idle(&[home.path().to_owned()], SID, BODY, || Err(refusal)).await;
         assert!(matches!(result, Err(reason) if reason == refusal));
         server.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn invalid_previous_turn_ids_prevent_submission() {
+    for id in [json!(""), json!(" \t"), Value::Null, json!(42)] {
+        let mut prior = previous();
+        prior.1["data"][0]["id"] = id;
+        check(vec![loaded(), metadata(), prior], SubmitOutcome::Rejected).await;
+    }
+}
+
+#[tokio::test]
+async fn invalid_acknowledgment_ids_never_produce_a_provisional_receipt() {
+    for id in [json!(""), json!(" \t"), Value::Null, json!(42)] {
+        let mut ack = submitted();
+        ack.1["turn"]["id"] = id;
+        check(
+            vec![loaded(), metadata(), previous(), ack],
+            SubmitOutcome::Unknown,
+        )
+        .await;
     }
 }
 

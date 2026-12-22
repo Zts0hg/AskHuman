@@ -6933,6 +6933,63 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_commands_prevent_idle_exit_only_while_their_replies_are_in_flight() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::test_state(dir.path());
+        state.active.store(0, Ordering::SeqCst);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        {
+            let mut config = state.config.lock().unwrap();
+            config.channels.auto_activation = false;
+            let bot = &mut config.channels.feishu;
+            bot.enabled = true;
+            bot.base_url = format!("http://{}", listener.local_addr().unwrap());
+            bot.app_id = "idle-exit".into();
+            bot.app_secret = "test".into();
+            bot.open_id = "owner".into();
+        }
+        // A missing event ID forces a refusal receipt before any on-disk claim or submission.
+        let event = serde_json::json!({
+            "sender": {"sender_id": {"open_id": "owner"}},
+            "message": {"chat_type": "p2p", "message_type": "text"}
+        });
+        let _listening = state.inbound_listeners.claim("feishu").unwrap();
+        // Even a zero timeout must wait for work to finish. An idle listener is not work.
+        let can_exit = || idle_exit_due(&state, Duration::ZERO);
+        assert!(can_exit());
+        for (command, protected) in [
+            ("/msg 7", false),
+            ("/msg hello", false),
+            ("/status", true),
+            ("/status 7", true),
+            ("/msg 7 hello", true),
+        ] {
+            let mut request = Box::pin(super::handle_inbound(
+                &state,
+                "feishu",
+                Some(command),
+                &event,
+            ));
+            let (socket, _) = tokio::select! {
+                result = listener.accept() => result.unwrap(),
+                _ = &mut request => panic!("{command} did not attempt a reply"),
+            };
+            assert_eq!(can_exit(), !protected, "{command} awaiting Feishu");
+            if command == "/status" {
+                drop(request);
+            } else {
+                drop(socket);
+                request.await;
+            }
+            assert!(can_exit(), "{command} cancelled or failed");
+        }
+    }
+
     #[tokio::test]
     async fn recoverable_asks_and_whats_next_deliver_interjections_and_receipts() {
         for whats_next in [false, true] {
