@@ -642,6 +642,152 @@ mod tests {
         check_unload_across_commands(false).await;
     }
 
+    async fn overlapping_status(sibling_first: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "cli";
+        for name in [sid, "sibling"] {
+            state
+                .agents
+                .upsert_working(AgentKind::Codex, name, None, None);
+        }
+        let ids = if sibling_first {
+            ["sibling", sid]
+        } else {
+            [sid, "sibling"]
+        };
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (home, server) = codex_cli::paused_unload_fixture(&ids, barrier.clone());
+        let groups =
+            HashMap::from([(vec![home.path().to_owned()], ids.map(String::from).to_vec())]);
+        let view = status_with(&state, |_| lookup(groups));
+        let message = event("offline");
+        let offline = || dispatch(&state, &config, &message, 1, "hello", Lang::En, dir.path());
+        let during = async {
+            barrier.wait().await;
+            let receipt = if sibling_first {
+                let (active, service, _) = codex_cli::active_target_fixture();
+                let concurrent =
+                    HashMap::from([(vec![active.path().to_owned()], vec![sid.to_owned()])]);
+                status_with(&state, |_| lookup(concurrent)).await;
+                service.await.unwrap();
+                None
+            } else {
+                Some(offline().await)
+            };
+            barrier.wait().await;
+            receipt
+        };
+        let (_, receipt) = tokio::join!(view, during);
+        server.await.unwrap();
+        let result = match receipt {
+            Some(result) => result,
+            None => offline().await,
+        };
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unavailable)));
+    }
+
+    #[tokio::test]
+    async fn status_publishes_unloading_before_the_next_thread_read() {
+        overlapping_status(false).await;
+    }
+
+    #[tokio::test]
+    async fn status_orders_each_read_after_any_wait_for_other_threads() {
+        overlapping_status(true).await;
+    }
+
+    #[tokio::test]
+    async fn a_send_checks_work_after_enumerating_the_loaded_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "cli";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let (home, server) = codex_cli::paused_unload_fixture(&[sid], barrier.clone());
+        let message = event("first");
+        let first = dispatch_in(
+            &state,
+            &config,
+            &message,
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), |_: &str| Ok(vec![home.path().to_owned()])),
+        );
+        let concurrent = async {
+            barrier.wait().await;
+            let (active, service, _) = codex_cli::active_target_fixture();
+            let groups = HashMap::from([(vec![active.path().to_owned()], vec![sid.to_owned()])]);
+            status_with(&state, |_| lookup(groups)).await;
+            service.await.unwrap();
+            barrier.wait().await;
+        };
+        let (result, ()) = tokio::join!(first, concurrent);
+        server.await.unwrap();
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unloaded)));
+        let later = dispatch(
+            &state,
+            &config,
+            &event("later"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(later, Handled::Idle(SubmitOutcome::Unavailable)));
+    }
+
+    #[tokio::test]
+    async fn a_finished_turn_read_after_a_work_report_can_still_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid, body) = codex_cli::idle_target_fixture();
+        state.agents.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnEnd,
+            sid,
+            None,
+            None,
+            now_secs(),
+        );
+        let first = std::cell::Cell::new(true);
+        let profiles = |_: &str| {
+            if first.replace(false) {
+                state.agents.apply_event(
+                    AgentKind::Codex,
+                    LifecycleEvent::TurnStart,
+                    sid,
+                    None,
+                    None,
+                    now_secs(),
+                );
+            }
+            Ok(vec![home.path().to_owned()])
+        };
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("after-work"),
+            1,
+            body,
+            Lang::En,
+            (dir.path(), profiles),
+        )
+        .await;
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(result, Handled::Silent));
+        server.await.unwrap();
+    }
+
     #[tokio::test]
     async fn a_live_active_observation_supersedes_an_older_status_read() {
         let dir = tempfile::tempdir().unwrap();

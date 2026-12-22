@@ -54,6 +54,34 @@ fn ours() -> Value {
 
 /// Replay precisely one exchange. Any extra requests (including a retry) fail the test.
 fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
+    fixture_with_pause(steps, None)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn paused_unload_fixture(
+    ids: &[&str],
+    barrier: std::sync::Arc<tokio::sync::Barrier>,
+) -> (TempDir, JoinHandle<()>) {
+    let mut steps = vec![("thread/loaded/list", json!({"data":ids,"nextCursor":null}))];
+    for sid in ids {
+        let mut step = metadata();
+        step.1["thread"]["id"] = json!(sid);
+        step.1["thread"]["status"]["type"] = json!("notLoaded");
+        steps.push(step);
+    }
+    // Pause the sibling read in a batch, or enumeration for a direct command.
+    let pause = if ids.len() == 1 {
+        "thread/loaded/list"
+    } else {
+        "sibling"
+    };
+    fixture_with_pause(steps, Some((pause, barrier)))
+}
+
+fn fixture_with_pause(
+    steps: Vec<Step>,
+    pause: Option<(&'static str, std::sync::Arc<tokio::sync::Barrier>)>,
+) -> (TempDir, JoinHandle<()>) {
     let home = tempfile::tempdir_in("/tmp").unwrap();
     let control = home.path().join("app-server-control");
     std::fs::create_dir(&control).unwrap();
@@ -78,7 +106,14 @@ fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
                     assert_eq!(params["cursor"], cursor);
                     cursor = result["nextCursor"].clone();
                 }
-                "thread/read" => assert_eq!(params, &json!({"threadId":SID,"includeTurns":false})),
+                "thread/read" => {
+                    let expected = if pause.is_some() {
+                        result["thread"]["id"].as_str().unwrap()
+                    } else {
+                        SID
+                    };
+                    assert_eq!(params, &json!({"threadId":expected,"includeTurns":false}));
+                }
                 "thread/turns/list" => {
                     assert_eq!(params["threadId"], SID);
                     assert_eq!(params["sortDirection"], "desc");
@@ -112,6 +147,12 @@ fn fixture(steps: Vec<Step>) -> (TempDir, JoinHandle<()>) {
                     }
                 }
                 other => panic!("unexpected method {other}"),
+            }
+            if let Some((target, sync)) = &pause {
+                if method == *target || (method == "thread/read" && params["threadId"] == *target) {
+                    sync.wait().await;
+                    sync.wait().await;
+                }
             }
             let response = if result.get("error").is_some() {
                 json!({"id":request["id"],"error":result["error"]})
