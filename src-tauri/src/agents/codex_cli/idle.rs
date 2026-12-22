@@ -1,7 +1,7 @@
 //! Short-lived connections to the local server that already owns the requested thread.
 //! This path never resumes a thread or subscribes to its app-server events.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -154,16 +154,30 @@ pub(crate) enum ThreadState {
     Unloaded,
 }
 
-pub(crate) async fn inspect_threads(
+impl ThreadState {
+    fn from_preflight(result: &Result<String, SubmitOutcome>) -> Option<Self> {
+        match result {
+            Ok(_) => Some(Self::Idle),
+            Err(SubmitOutcome::Working) => Some(Self::Working),
+            Err(SubmitOutcome::Unloaded) => Some(Self::Unloaded),
+            _ => None,
+        }
+    }
+}
+
+/// A card can overlap a text command. Order each read after enumeration
+/// and publish it before waiting for any other thread on the same connection.
+pub(crate) async fn inspect_threads<C>(
     homes: &[PathBuf],
     sessions: &[String],
-) -> HashMap<String, ThreadState> {
-    let mut states = HashMap::new();
+    begin: impl Fn(&str) -> C,
+    mut observe: impl FnMut(&str, C, ThreadState),
+) {
     if sessions.is_empty() {
-        return states;
+        return;
     }
     let Ok(mut profiles) = Profiles::open(homes).await else {
-        return states;
+        return;
     };
     let mut seen = HashSet::new();
     for sid in sessions {
@@ -173,15 +187,12 @@ pub(crate) async fn inspect_threads(
         let Ok(owner) = profiles.owner(sid) else {
             continue;
         };
-        let state = match preflight(&mut profiles.0[owner].0, sid).await {
-            Ok(_) => ThreadState::Idle,
-            Err(SubmitOutcome::Working) => ThreadState::Working,
-            Err(SubmitOutcome::Unloaded) => ThreadState::Unloaded,
-            Err(_) => continue,
-        };
-        states.insert(sid.clone(), state);
+        let check = begin(sid);
+        let result = preflight(&mut profiles.0[owner].0, sid).await;
+        if let Some(status) = ThreadState::from_preflight(&result) {
+            observe(sid, check, status);
+        }
     }
-    states
 }
 
 async fn latest_turn(server: &mut Connection, sid: &str, view: &str) -> Option<Value> {
@@ -262,11 +273,14 @@ impl Confirmation {
     }
 }
 
-pub(crate) async fn submit_idle(
+/// Bind the registration to this preflight, then let the caller record its
+/// result and recheck permissions immediately before the only possible write.
+pub(crate) async fn submit_idle<C>(
     homes: &[PathBuf],
     sid: &str,
     body: &str,
-    still_allowed: impl FnOnce() -> Result<(), SubmitOutcome>,
+    begin: impl FnOnce() -> C,
+    observe: impl FnOnce(C, ThreadState) -> Result<(), SubmitOutcome>,
 ) -> Result<Confirmation, SubmitOutcome> {
     if sid.trim().is_empty() || body.trim().is_empty() {
         return Err(SubmitOutcome::Rejected);
@@ -275,13 +289,17 @@ pub(crate) async fn submit_idle(
     let index = profiles.owner(sid)?;
     let (mut server, _) = profiles.0.swap_remove(index);
     drop(profiles);
-    let previous = preflight(&mut server, sid).await?;
     let input_id = uuid::Uuid::new_v4().to_string();
     let params = json!({
         "threadId":sid, "clientUserMessageId":input_id,
         "input":[{"type":"text","text":body,"text_elements":[]}],
     });
-    still_allowed()?;
+    let check = begin();
+    let result = preflight(&mut server, sid).await;
+    if let Some(status) = ThreadState::from_preflight(&result) {
+        observe(check, status)?;
+    }
+    let previous = result?;
     let Ok(response) = server.exchange("turn/start", params).await else {
         return Err(SubmitOutcome::Unknown);
     };
