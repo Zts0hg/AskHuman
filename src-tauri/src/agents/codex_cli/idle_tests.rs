@@ -383,8 +383,8 @@ async fn an_enabled_extra_home_can_be_the_only_owner_for_list_and_send() {
     let (extra, secondary) = fixture(vec![loaded(), metadata(), previous()]);
     let homes = [daily.path().to_owned(), extra.path().to_owned()];
     assert_eq!(
-        available_idle(&homes, &[SID.to_owned()]).await,
-        HashSet::from([SID.to_owned()])
+        inspect_threads(&homes, &[SID.to_owned()]).await,
+        HashMap::from([(SID.to_owned(), ThreadState::Idle)])
     );
     primary.await.unwrap();
     secondary.await.unwrap();
@@ -417,7 +417,7 @@ async fn duplicate_loaded_ids_or_an_unreadable_service_prevent_a_start() {
             let (extra, secondary) = fixture(vec![second]);
             let homes = [daily.path().to_owned(), extra.path().to_owned()];
             if list {
-                assert!(available_idle(&homes, &[SID.to_owned()]).await.is_empty());
+                assert!(inspect_threads(&homes, &[SID.to_owned()]).await.is_empty());
             } else {
                 assert!(matches!(
                     submit_idle(&homes, SID, BODY, || Ok(())).await,
@@ -435,9 +435,10 @@ async fn a_live_turn_overrides_an_idle_metadata_snapshot_in_status() {
     let mut active = previous();
     active.1["data"][0]["status"] = json!("inProgress");
     let (home, server) = fixture(vec![loaded(), metadata(), active]);
-    assert!(available_idle(&[home.path().to_owned()], &[SID.to_owned()])
-        .await
-        .is_empty());
+    assert_eq!(
+        inspect_threads(&[home.path().to_owned()], &[SID.to_owned()]).await,
+        HashMap::from([(SID.to_owned(), ThreadState::Working)])
+    );
     server.await.unwrap();
 }
 
@@ -454,8 +455,8 @@ async fn status_pages_once_and_requires_no_terminal_or_process() {
     ]);
     let ids = [SID.to_owned(), "unloaded".to_owned(), SID.to_owned()];
     assert_eq!(
-        available_idle(&[dir.path().to_owned()], &ids).await,
-        HashSet::from([SID.to_owned()])
+        inspect_threads(&[dir.path().to_owned()], &ids).await,
+        HashMap::from([(SID.to_owned(), ThreadState::Idle)])
     );
     server.await.unwrap();
 }

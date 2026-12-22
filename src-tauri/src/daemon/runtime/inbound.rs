@@ -762,6 +762,11 @@ pub(super) fn spawn_read_receipts(
         .lock()
         .unwrap()
         .push((session_id.to_owned(), channels.clone()));
+    // Queueing is complete. Protect the separate read notification from the
+    // moment the hook hands it off until Feishu responds or the task is dropped.
+    let mut receipt = channels
+        .iter()
+        .find_map(|ch| state.begin_feishu_request(ch));
     let state = state.clone();
     let session_id = session_id.to_string();
     tokio::spawn(async move {
@@ -786,6 +791,9 @@ pub(super) fn spawn_read_receipts(
                 continue;
             }
             let _ = reply_channel_text(&ch, &config, &text).await;
+            if ch == "feishu" {
+                drop(receipt.take());
+            }
         }
     });
 }

@@ -323,6 +323,14 @@ pub(super) async fn send_agent_picker(
     let Some(mid) = send_select_card(channel_id, config, &view).await else {
         return false;
     };
+    // A page without a routable message ID needs the same text fallback as a failed card.
+    if cfg!(target_os = "macos")
+        && channel_id == "feishu"
+        && kind == PickerKind::Status
+        && mid.trim().is_empty()
+    {
+        return false;
+    }
     register_picker(
         state,
         PickerEntry {

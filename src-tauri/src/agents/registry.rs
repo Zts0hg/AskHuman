@@ -11,10 +11,10 @@
 //! 不做存活轮询**，纯由 D12 TTL + `working_backstop_sweep` 治理——与 Claude 被 PID-scrub 时**同一
 //! 条路径**。打断 / 关窗（Codex 无对应 hook，同 Claude）靠 `working_backstop_sweep` 超时兜底降级。
 
+#[cfg(target_os = "macos")]
+use super::codex_cli::ThreadState;
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
-#[cfg(target_os = "macos")]
-use std::sync::{atomic::AtomicBool, Arc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -203,7 +203,9 @@ struct Inner {
     evicted_codex_cli: HashMap<String, RetiredCodexCli>,
     // Local to the daemon. Each value lives only for the working report it describes.
     #[cfg(target_os = "macos")]
-    codex_work: HashMap<String, Arc<AtomicBool>>,
+    codex_work: HashMap<String, (u64, ThreadState)>,
+    #[cfg(target_os = "macos")]
+    next_codex_check: u64,
 }
 
 impl Inner {
@@ -917,6 +919,14 @@ impl AgentRegistry {
         // false**，避免长回合里每次工具调用都落盘/广播（last_activity 仍已在内存刷新，喂兜底超时；
         // 相对时间由前端 ticker + 15s 轮询广播兜底）。
         let prev = inner.active[idx].state;
+        // An anonymous post-tool event can only sustain existing work. A delayed
+        // report for the same identified turn cannot establish a new one either.
+        #[cfg(target_os = "macos")]
+        let same_turn_activity = event == LifecycleEvent::Activity
+            && observation.is_some_and(|report| match report.turn_id.as_deref() {
+                Some(id) => inner.active[idx].active_turn_id.as_deref() == Some(id),
+                None => report.tool_finished,
+            });
         if let Some(observation) = observation {
             let effective_turn_id = authoritative_turn_id
                 .then_some(())
@@ -1001,7 +1011,8 @@ impl AgentRegistry {
             }
         }
         #[cfg(target_os = "macos")]
-        if kind == AgentKind::Codex && event != LifecycleEvent::SessionStart {
+        if kind == AgentKind::Codex && event != LifecycleEvent::SessionStart && !same_turn_activity
+        {
             inner.codex_work.remove(session_id);
         }
         match event {
@@ -1216,10 +1227,7 @@ impl AgentRegistry {
         }
         let now = now_secs();
         let mut inner = self.inner.lock().unwrap();
-        #[cfg(target_os = "macos")]
-        if kind == AgentKind::Codex {
-            inner.codex_work.remove(session_id);
-        }
+        // The lifecycle event already advanced work identity before this display update.
         if let Some(r) = inner
             .active
             .iter_mut()
@@ -2279,17 +2287,48 @@ impl AgentRegistry {
         }))
     }
 
-    /// A shared flag ties Feishu's idle evidence to one working registration. Replacing
-    /// the registration invalidates even a read still in flight within the same second.
+    /// A status card and a text command may inspect one registration concurrently.
+    /// Number the checks before doing I/O. New work removes the entire entry.
     #[cfg(target_os = "macos")]
-    pub(crate) fn codex_idle_observation(&self, sid: &str) -> Option<Arc<AtomicBool>> {
+    pub(crate) fn begin_codex_check(&self, sid: &str) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
         if !inner.active.iter().any(|r| {
             r.kind == AgentKind::Codex && r.state == AgentState::Working && r.session_id == sid
         }) {
             return None;
         }
-        Some(inner.codex_work.entry(sid.to_owned()).or_default().clone())
+        inner.next_codex_check += 1;
+        let check = inner.next_codex_check;
+        inner
+            .codex_work
+            .entry(sid.to_owned())
+            .or_insert((check, ThreadState::Working));
+        Some(check)
+    }
+
+    /// Only definitive observations supersede earlier evidence. If another check
+    /// finished first, the caller may use its result only when both agree.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn record_codex_check(&self, sid: &str, check: u64, state: ThreadState) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some((last, current)) = inner.codex_work.get_mut(sid) else {
+            return false;
+        };
+        if check >= *last {
+            *last = check;
+            *current = state;
+        }
+        *current == state
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn codex_work_possible(&self, sid: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .codex_work
+            .get(sid)
+            .is_none_or(|(_, state)| *state == ThreadState::Working)
     }
 
     /// Capture both halves of the Feishu view in one critical section. No profile
@@ -2951,8 +2990,6 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn a_late_tool_report_for_the_same_turn_cannot_restore_disproved_work() {
-        use std::sync::atomic::Ordering;
-
         let r = reg();
         let sid = "delayed-hook";
         let apply = |event, observation: &Observation| {
@@ -2967,20 +3004,18 @@ mod tests {
             )
         };
         assert!(apply(LifecycleEvent::TurnStart, &observed("prior", None)).accepted);
-        let flag = r.codex_idle_observation(sid).unwrap();
-        flag.store(true, Ordering::Release);
+        let check = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, check, ThreadState::Idle));
         let mut late = observed("prior", None);
         late.tool_finished = true;
-        apply(LifecycleEvent::Activity, &late);
-        assert!(r
-            .codex_idle_observation(sid)
-            .unwrap()
-            .load(Ordering::Acquire));
+        for turn in [Some("prior".to_owned()), None] {
+            late.turn_id = turn;
+            apply(LifecycleEvent::Activity, &late);
+            assert!(!r.codex_work_possible(sid));
+        }
         assert!(apply(LifecycleEvent::TurnStart, &observed("new", None)).accepted);
-        assert!(!r
-            .codex_idle_observation(sid)
-            .unwrap()
-            .load(Ordering::Acquire));
+        assert!(r.codex_work_possible(sid));
+        assert!(!r.record_codex_check(sid, check, ThreadState::Idle));
     }
 
     #[test]
