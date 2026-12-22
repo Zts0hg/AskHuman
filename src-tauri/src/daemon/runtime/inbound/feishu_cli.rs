@@ -559,6 +559,116 @@ mod tests {
         assert_eq!(state.interject.pending_count(sid), 0);
     }
 
+    async fn check_unload_across_commands(status_first: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::missing_target_fixture(true);
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        if status_first {
+            let groups = HashMap::from([(vec![home.path().to_owned()], vec![sid.to_owned()])]);
+            status_with(&state, |_| lookup(groups)).await;
+        } else {
+            let result = dispatch_in(
+                &state,
+                &config,
+                &event("first"),
+                1,
+                "hello",
+                Lang::En,
+                (dir.path(), |_: &str| Ok(vec![home.path().to_owned()])),
+            )
+            .await;
+            assert!(matches!(result, Handled::Idle(SubmitOutcome::Unloaded)));
+        }
+        server.await.unwrap();
+        let (other, service, _) = codex_cli::missing_target_fixture(false);
+        let missing = dispatch_in(
+            &state,
+            &config,
+            &event("absent"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), |_: &str| Ok(vec![other.path().to_owned()])),
+        )
+        .await;
+        service.await.unwrap();
+        let offline = dispatch(
+            &state,
+            &config,
+            &event("offline"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(missing, Handled::Idle(SubmitOutcome::Unloaded)));
+        assert!(matches!(offline, Handled::Idle(SubmitOutcome::Unavailable)));
+
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let fresh = dispatch(
+            &state,
+            &config,
+            &event("new"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(matches!(fresh, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
+    async fn explicit_unload_in_status_blocks_later_stale_delivery() {
+        check_unload_across_commands(true).await;
+    }
+
+    #[tokio::test]
+    async fn explicit_unload_in_dispatch_blocks_later_stale_delivery() {
+        check_unload_across_commands(false).await;
+    }
+
+    #[tokio::test]
+    async fn a_live_active_observation_supersedes_an_older_status_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::active_target_fixture();
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let groups = HashMap::from([(vec![home.path().to_owned()], vec![sid.to_owned()])]);
+        let older = status_with(&state, |_| async {
+            let active = status_with(&state, |_| lookup(groups)).await;
+            assert_eq!(active[0]["state"], "working");
+            HashSet::from([sid.to_owned()])
+        })
+        .await;
+        server.await.unwrap();
+        assert_eq!(older[0]["state"], "working");
+        let result = dispatch(
+            &state,
+            &config,
+            &event("new"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(matches!(result, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
     #[tokio::test]
     async fn a_work_signal_during_status_invalidates_the_idle_observation() {
         let dir = tempfile::tempdir().unwrap();
@@ -637,6 +747,18 @@ mod tests {
         server.await.unwrap();
         assert!(matches!(refused, Handled::Idle(SubmitOutcome::Ambiguous)));
         assert_eq!(state.interject.pending_count(sid), 0);
+        let offline = dispatch(
+            &state,
+            &config,
+            &event("later"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(offline, Handled::Idle(SubmitOutcome::Unavailable)));
     }
 
     #[tokio::test]

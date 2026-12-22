@@ -3143,7 +3143,7 @@ mod status_page_tests {
         state: &Arc<ServerState>,
         snapshot: &Value,
         messages: &mut Vec<(String, Value)>,
-        failed_request: Option<usize>,
+        response_override: Option<(usize, &Value)>,
     ) {
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
@@ -3168,10 +3168,9 @@ mod status_page_tests {
                         serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
                     messages.push((body["msg_type"].as_str().unwrap().to_owned(), content));
                     let n = messages.len();
-                    if Some(n) == failed_request {
-                        json!({"code": 230020, "msg": "rate limited"})
-                    } else {
-                        json!({"code": 0, "data": {"message_id": format!("message-{n}")}})
+                    match response_override {
+                        Some((request, response)) if n == request => response.clone(),
+                        _ => json!({"code": 0, "data": {"message_id": format!("message-{n}")}}),
                     }
                 }
                 .to_string();
@@ -3352,20 +3351,40 @@ mod status_page_tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn feishu_status_pages_send_only_the_failed_page_as_text_and_keep_button_owners() {
+        assert_second_page_fallback(json!({"code": 230020, "msg": "rate limited"})).await;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_fall_back_when_a_success_response_lacks_a_usable_message_id() {
+        for data in [
+            json!({}),
+            json!({"message_id": null}),
+            json!({"message_id": ""}),
+            json!({"message_id": " \t\n "}),
+            json!({"message_id": 42}),
+        ] {
+            assert_second_page_fallback(json!({"code": 0, "data": data})).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn assert_second_page_fallback(response: Value) {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
         state.select.pickers.lock().unwrap().clear();
         let lang = Lang::Zh;
         let snapshot = snapshot(41);
         let mut messages = Vec::new();
-        send_to_fake_feishu(&state, &snapshot, &mut messages, Some(2)).await;
+        send_to_fake_feishu(&state, &snapshot, &mut messages, Some((2, &response))).await;
 
         assert_eq!(
             messages
                 .iter()
                 .map(|(kind, _)| kind.as_str())
                 .collect::<Vec<_>>(),
-            ["interactive", "interactive", "text", "interactive"]
+            ["interactive", "interactive", "text", "interactive"],
+            "second page response: {response}"
         );
         // The first page holds the even numbers. Page two holds odd numbers 1 through 39.
         let failed = Value::Array(
@@ -3386,7 +3405,7 @@ mod status_page_tests {
         assert_eq!(messages[2].1["text"], expected);
 
         let pickers = state.select.pickers.lock().unwrap();
-        assert_eq!(pickers.len(), 2);
+        assert_eq!(pickers.len(), 2, "second page response: {response}");
         assert_eq!(pickers[0].message_id, "message-1");
         assert_eq!(
             pickers[0].options,
@@ -3396,16 +3415,21 @@ mod status_page_tests {
         );
         assert_eq!(pickers[1].message_id, "message-4");
         assert_eq!(pickers[1].options, ["session-41"]);
-        for (message, picker) in [(&messages[0].1, &pickers[0]), (&messages[3].1, &pickers[1])] {
+        for (i, picker) in [(0, &pickers[0]), (3, &pickers[1])] {
+            assert_eq!(picker.channel, "feishu");
             assert_eq!(picker.kind, PickerKind::Status);
-            let elements = message["body"]["elements"].as_array().unwrap();
+            let elements = messages[i].1["body"]["elements"].as_array().unwrap();
             assert_eq!(elements[0]["text"]["content"], picker.title);
             let rows = elements.iter().filter(|el| el["tag"] == "column_set");
             let indices: Vec<_> = rows
                 .map(|row| {
-                    row["columns"][1]["elements"][0]["behaviors"][0]["value"]["select"]
-                        .as_u64()
-                        .unwrap() as usize
+                    let event = json!({
+                        "context": {"open_message_id": format!("message-{}", i + 1)},
+                        "action": row["columns"][1]["elements"][0]["behaviors"][0],
+                    });
+                    let (mid, index) = crate::feishu::card::parse_select_action(&event).unwrap();
+                    assert_eq!(mid, picker.message_id);
+                    index
                 })
                 .collect();
             assert!(indices.into_iter().eq(0..picker.options.len()));

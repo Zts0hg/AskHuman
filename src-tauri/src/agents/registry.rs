@@ -2948,6 +2948,41 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_late_tool_report_for_the_same_turn_cannot_restore_disproved_work() {
+        use std::sync::atomic::Ordering;
+
+        let r = reg();
+        let sid = "delayed-hook";
+        let apply = |event, observation: &Observation| {
+            r.apply_observed(
+                AgentKind::Codex,
+                event,
+                sid,
+                None,
+                None,
+                100,
+                Some(observation),
+            )
+        };
+        assert!(apply(LifecycleEvent::TurnStart, &observed("prior", None)).accepted);
+        let flag = r.codex_idle_observation(sid).unwrap();
+        flag.store(true, Ordering::Release);
+        let mut late = observed("prior", None);
+        late.tool_finished = true;
+        apply(LifecycleEvent::Activity, &late);
+        assert!(r
+            .codex_idle_observation(sid)
+            .unwrap()
+            .load(Ordering::Acquire));
+        assert!(apply(LifecycleEvent::TurnStart, &observed("new", None)).accepted);
+        assert!(!r
+            .codex_idle_observation(sid)
+            .unwrap()
+            .load(Ordering::Acquire));
+    }
+
     #[test]
     fn turn_events_toggle_working_idle() {
         let r = reg();

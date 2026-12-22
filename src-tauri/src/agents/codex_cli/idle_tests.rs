@@ -140,6 +140,14 @@ pub(crate) fn idle_target_fixture() -> (TempDir, JoinHandle<()>, &'static str, &
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn active_target_fixture() -> (TempDir, JoinHandle<()>, &'static str) {
+    let mut target = metadata();
+    target.1["thread"]["status"]["type"] = json!("active");
+    let (dir, server) = fixture(vec![loaded(), target]);
+    (dir, server, SID)
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn missing_target_fixture(explicit: bool) -> (TempDir, JoinHandle<()>, &'static str) {
     let steps = if explicit {
         let mut target = metadata();
