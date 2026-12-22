@@ -187,6 +187,14 @@ impl RetiredCodexCli {
     }
 }
 
+/// The first check separates successive work reports, even when their timestamps
+/// are equal. Retirement and history trimming do not signal new work.
+#[cfg(target_os = "macos")]
+struct CodexChecks {
+    first: u64,
+    latest: Option<(u64, ThreadState)>,
+}
+
 #[derive(Default)]
 struct Inner {
     /// 活动记录（工作中 / 空闲），按 session_id 索引（保持插入顺序用 Vec 即可，量小）。
@@ -201,9 +209,9 @@ struct Inner {
     /// Only entries evicted from ordinary history in this daemon run. No transcripts or results.
     #[cfg(target_os = "macos")]
     evicted_codex_cli: HashMap<String, RetiredCodexCli>,
-    // Local to the daemon. Each value lives only for the working report it describes.
+    // Keep observations for registered threads, including retired CLI candidates.
     #[cfg(target_os = "macos")]
-    codex_work: HashMap<String, (u64, ThreadState)>,
+    codex_checks: HashMap<String, CodexChecks>,
     #[cfg(target_os = "macos")]
     next_codex_check: u64,
 }
@@ -1013,7 +1021,7 @@ impl AgentRegistry {
         #[cfg(target_os = "macos")]
         if kind == AgentKind::Codex && event != LifecycleEvent::SessionStart && !same_turn_activity
         {
-            inner.codex_work.remove(session_id);
+            inner.codex_checks.remove(session_id);
         }
         match event {
             LifecycleEvent::SessionStart => { /* 已确保登记，保持 Idle */ }
@@ -1098,7 +1106,7 @@ impl AgentRegistry {
         #[cfg(target_os = "macos")]
         if kind == AgentKind::Codex {
             inner.evicted_codex_cli.remove(session_id);
-            inner.codex_work.remove(session_id);
+            inner.codex_checks.remove(session_id);
         }
         let before = inner.active.len() + inner.ended.len();
         inner
@@ -1284,7 +1292,7 @@ impl AgentRegistry {
         let mut inner = self.inner.lock().unwrap();
         #[cfg(target_os = "macos")]
         if kind == AgentKind::Codex {
-            inner.codex_work.remove(session_id);
+            inner.codex_checks.remove(session_id);
         }
         let existing = inner
             .active
@@ -2292,33 +2300,45 @@ impl AgentRegistry {
     #[cfg(target_os = "macos")]
     pub(crate) fn begin_codex_check(&self, sid: &str) -> Option<u64> {
         let mut inner = self.inner.lock().unwrap();
-        if !inner.active.iter().any(|r| {
-            r.kind == AgentKind::Codex && r.state == AgentState::Working && r.session_id == sid
-        }) {
+        let registered = inner.evicted_codex_cli.contains_key(sid)
+            || inner
+                .active
+                .iter()
+                .chain(&inner.ended)
+                .any(|r| r.kind == AgentKind::Codex && r.session_id == sid);
+        if !registered {
             return None;
         }
         inner.next_codex_check += 1;
         let check = inner.next_codex_check;
         inner
-            .codex_work
+            .codex_checks
             .entry(sid.to_owned())
-            .or_insert((check, ThreadState::Working));
+            .or_insert(CodexChecks {
+                first: check,
+                latest: None,
+            });
         Some(check)
     }
 
-    /// Only definitive observations supersede earlier evidence. If another check
-    /// finished first, the caller may use its result only when both agree.
+    /// Only definitive observations supersede earlier evidence. A late reply
+    /// from a prior generation cannot be used even when the two states agree.
     #[cfg(target_os = "macos")]
     pub(crate) fn record_codex_check(&self, sid: &str, check: u64, state: ThreadState) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        let Some((last, current)) = inner.codex_work.get_mut(sid) else {
+        let Some(checks) = inner.codex_checks.get_mut(sid) else {
             return false;
         };
-        if check >= *last {
-            *last = check;
-            *current = state;
+        if check < checks.first {
+            return false;
         }
-        *current == state
+        if let Some((last, current)) = checks.latest {
+            if check < last {
+                return current == state;
+            }
+        }
+        checks.latest = Some((check, state));
+        true
     }
 
     /// Admit an interjection against the same working record as the final check.
@@ -2331,9 +2351,9 @@ impl AgentRegistry {
         append: impl FnOnce() -> T,
     ) -> Result<T, ThreadState> {
         let inner = self.inner.lock().unwrap();
-        if let Some((_, status)) = inner.codex_work.get(sid) {
-            if *status != ThreadState::Working {
-                return Err(*status);
+        if let Some((_, status)) = inner.codex_checks.get(sid).and_then(|c| c.latest) {
+            if status != ThreadState::Working {
+                return Err(status);
             }
         }
         if !inner.active.iter().any(|r| {
@@ -2344,15 +2364,13 @@ impl AgentRegistry {
         Ok(append())
     }
 
-    /// Earlier rows may have changed while the rest of a status page was read.
+    /// A concurrent operation can supersede a result before display or submission.
     #[cfg(target_os = "macos")]
-    pub(crate) fn codex_check_still_idle(&self, sid: &str, check: u64) -> bool {
-        self.inner
-            .lock()
-            .unwrap()
-            .codex_work
-            .get(sid)
-            .is_some_and(|(last, state)| *last >= check && *state == ThreadState::Idle)
+    pub(crate) fn codex_check_state(&self, sid: &str, check: u64) -> Option<ThreadState> {
+        let inner = self.inner.lock().unwrap();
+        let checks = inner.codex_checks.get(sid)?;
+        let (last, state) = checks.latest?;
+        (checks.first <= check && check <= last).then_some(state)
     }
 
     /// Capture both halves of the Feishu view in one critical section. No profile
@@ -2573,10 +2591,6 @@ fn trim_ended(inner: &mut Inner, now_ms: u64) {
 }
 
 fn push_ended(inner: &mut Inner, rec: AgentRecord) {
-    #[cfg(target_os = "macos")]
-    if rec.kind == AgentKind::Codex {
-        inner.codex_work.remove(&rec.session_id);
-    }
     inner.ended.push_back(rec);
     trim_ended(inner, now_secs().saturating_mul(1000));
 }
@@ -3922,7 +3936,9 @@ mod tests {
         );
         r.inner.lock().unwrap().active[0].title = Some("Example".into());
         assert!(r.retired_codex_cli().is_empty());
+        let before_expiry = r.begin_codex_check(sid).unwrap();
         assert!(r.ttl_sweep());
+        assert!(r.record_codex_check(sid, before_expiry, ThreadState::Idle));
         let candidates = r.retired_codex_cli();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0]["kind"], "codex");
@@ -3945,6 +3961,10 @@ mod tests {
         }
         assert!(!r.knows_session(AgentKind::Codex, sid));
         assert_eq!(r.retired_codex_cli(), candidates);
+        assert_eq!(
+            r.codex_check_state(sid, before_expiry),
+            Some(ThreadState::Idle)
+        );
         let earlier = r.begin_codex_check(sid).unwrap();
         let newer = r.begin_codex_check(sid).unwrap();
         assert!(r.record_codex_check(sid, newer, ThreadState::Unloaded));
@@ -3963,6 +3983,11 @@ mod tests {
         assert!(r.retired_codex_cli().is_empty());
         assert_eq!(r.inner.lock().unwrap().active[0].seq, 1);
         assert_eq!(r.working_count(), 1);
+        let fresh = r.begin_codex_check(sid).unwrap();
+        assert!(r.with_codex_work(sid, || ()).is_ok());
+        assert!(!r.record_codex_check(sid, newer, ThreadState::Unloaded));
+        assert!(r.record_codex_check(sid, fresh, ThreadState::Idle));
+        assert_eq!(r.codex_check_state(sid, earlier), None);
     }
 
     #[cfg(target_os = "macos")]
