@@ -3105,13 +3105,15 @@ mod status_page_tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn feishu_status_pages_send_only_the_failed_page_as_text_and_keep_button_owners() {
+    async fn send_to_fake_feishu(
+        state: &Arc<ServerState>,
+        snapshot: &Value,
+        messages: &mut Vec<(String, Value)>,
+        failed_request: Option<usize>,
+    ) {
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_state(dir.path());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut config = AppConfig::default();
         let feishu = &mut config.channels.feishu;
@@ -3120,9 +3122,6 @@ mod status_page_tests {
         feishu.app_secret = "test".into();
         feishu.open_id = "test-owner".into();
 
-        let lang = Lang::Zh;
-        let snapshot = snapshot(41);
-        let mut messages = Vec::new();
         let serve = async {
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
@@ -3134,9 +3133,11 @@ mod status_page_tests {
                     let content: Value =
                         serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
                     messages.push((body["msg_type"].as_str().unwrap().to_owned(), content));
-                    match messages.len() {
-                        2 => json!({"code": 230020, "msg": "rate limited"}),
-                        n => json!({"code": 0, "data": {"message_id": format!("message-{n}")}}),
+                    let n = messages.len();
+                    if Some(n) == failed_request {
+                        json!({"code": 230020, "msg": "rate limited"})
+                    } else {
+                        json!({"code": 0, "data": {"message_id": format!("message-{n}")}})
                     }
                 }
                 .to_string();
@@ -3148,9 +3149,113 @@ mod status_page_tests {
             }
         };
         tokio::select! {
-            _ = send_status_list(&state, "feishu", &config, &snapshot, lang) => {},
+            _ = send_status_list(state, "feishu", &config, snapshot, Lang::Zh) => {},
             _ = serve => unreachable!(),
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_status_buttons(
+        state: &ServerState,
+        messages: &[(String, Value)],
+        first_message: usize,
+        snapshot: &Value,
+    ) {
+        let expected = agent_options(snapshot, &Default::default(), 0, Lang::Zh);
+        let pickers = state.select.pickers.lock().unwrap();
+        let mut targets = Vec::new();
+        for (i, (kind, card)) in messages.iter().enumerate().skip(first_message - 1) {
+            assert_eq!(kind, "interactive");
+            let elements = card["body"]["elements"].as_array().unwrap();
+            for row in elements.iter().filter(|el| el["tag"] == "column_set") {
+                let event = json!({
+                    "context": {"open_message_id": format!("message-{}", i + 1)},
+                    "action": row["columns"][1]["elements"][0]["behaviors"][0],
+                });
+                let (mid, index) = crate::feishu::card::parse_select_action(&event).unwrap();
+                let picker = pickers
+                    .iter()
+                    .find(|p| p.channel == "feishu" && p.message_id == mid)
+                    .unwrap_or_else(|| panic!("missing callback for {mid}"));
+                assert_eq!(picker.kind, PickerKind::Status);
+                targets.push(&picker.options[index]);
+            }
+        }
+        assert_eq!(targets, expected.iter().map(|o| &o.id).collect::<Vec<_>>());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_keep_all_buttons_beyond_twenty_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.select.pickers.lock().unwrap().clear();
+        let rows = snapshot(401);
+        let mut messages = Vec::new();
+        send_to_fake_feishu(&state, &rows, &mut messages, None).await;
+        assert_eq!(messages.len(), 21);
+        assert_status_buttons(&state, &messages, 1, &rows);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_evict_older_queries_but_keep_pending_inputs_and_all_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let now = now_secs();
+        // Seed in memory only. Registering an input card would write the recovery file.
+        *state.select.pickers.lock().unwrap() = (1..=19)
+            .map(|i| PickerEntry {
+                channel: "feishu".into(),
+                message_id: format!("compose-{i}"),
+                kind: PickerKind::MsgCompose,
+                title: "Input".into(),
+                options: Vec::new(),
+                payload: crate::msg_card::encode_payload(&crate::msg_card::MsgComposePayload {
+                    session_id: format!("target-{i}"),
+                    expires_at: now + SELECT_PICKER_TTL_SECS,
+                    recovered: false,
+                }),
+                created_at: now,
+                posted_ms: now_ms(),
+            })
+            .collect();
+        let mut messages = Vec::new();
+        let single = snapshot(1);
+        send_to_fake_feishu(&state, &single, &mut messages, None).await;
+        let rows = snapshot(21);
+        send_to_fake_feishu(&state, &rows, &mut messages, None).await;
+        assert_eq!(messages.len(), 3);
+        assert_status_buttons(&state, &messages, 2, &rows);
+        {
+            let pickers = state.select.pickers.lock().unwrap();
+            assert_eq!(pickers.len(), 21);
+            assert!(pickers.iter().all(|p| p.message_id != "message-1"));
+        }
+
+        send_to_fake_feishu(&state, &single, &mut messages, None).await;
+        assert_status_buttons(&state, &messages, 4, &single);
+        let pickers = state.select.pickers.lock().unwrap();
+        assert_eq!(pickers.len(), 20);
+        for i in 1..=19 {
+            let mid = format!("compose-{i}");
+            let picker = pickers.iter().find(|p| p.message_id == mid).unwrap();
+            assert_eq!(picker.kind, PickerKind::MsgCompose);
+            let payload = crate::msg_card::decode_payload(picker.payload.as_deref()).unwrap();
+            assert_eq!(payload.session_id, format!("target-{i}"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_send_only_the_failed_page_as_text_and_keep_button_owners() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.select.pickers.lock().unwrap().clear();
+        let lang = Lang::Zh;
+        let snapshot = snapshot(41);
+        let mut messages = Vec::new();
+        send_to_fake_feishu(&state, &snapshot, &mut messages, Some(2)).await;
 
         assert_eq!(
             messages
