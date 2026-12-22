@@ -7004,6 +7004,102 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn feishu_read_receipt_keeps_the_daemon_active_after_the_hook_consumes_the_queue() {
+        use crate::ipc::{read_msg, InterjectAction, ServerMsg};
+        use http_body_util::{BodyExt, Full};
+        use hyper::{body::Incoming, service::service_fn, Request, Response};
+        use hyper_util::rt::TokioIo;
+        use serde_json::Value;
+        use std::convert::Infallible;
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::test_state(dir.path());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        {
+            let mut config = state.config.lock().unwrap();
+            let bot = &mut config.channels.feishu;
+            bot.enabled = true;
+            bot.base_url = format!("http://{}", listener.local_addr().unwrap());
+            bot.app_id = "read-receipt".into();
+            bot.app_secret = "test".into();
+            bot.open_id = "owner".into();
+        }
+        let can_exit = || idle_exit_due(&state, Duration::ZERO);
+        for source in ["ios:test", "feishu"] {
+            state.active.store(1, Ordering::SeqCst);
+            assert_eq!(
+                state
+                    .interject
+                    .append("session", "queued", vec![], Some(source)),
+                1
+            );
+            let (hook, daemon) = tokio::io::duplex(4096);
+            let mut writer: super::Writer = Box::new(daemon);
+            assert!(super::answer_interject_poll(&state, &mut writer, "session")
+                .await
+                .is_none());
+            drop(writer);
+            state.finish_activity();
+            // On this current-thread runtime the receipt task has not been polled yet.
+            assert_eq!(can_exit(), source != "feishu", "{source} after hook exit");
+            assert_eq!(state.interject.pending_count("session"), 0);
+            let mut reader = tokio::io::BufReader::new(hook);
+            assert!(matches!(
+                read_msg(&mut reader).await.unwrap(),
+                Some(ServerMsg::InterjectDecision {
+                    action: InterjectAction::Message, text, ..
+                }) if text == "queued"
+            ));
+        }
+
+        // Answer authentication first, then inspect the actual message before replying.
+        let serve = async {
+            for (path, response) in [
+                (
+                    "/open-apis/auth/v3/tenant_access_token/internal",
+                    r#"{"code":0,"tenant_access_token":"token"}"#,
+                ),
+                (
+                    "/open-apis/im/v1/messages",
+                    r#"{"code":0,"data":{"message_id":"read"}}"#,
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let service = service_fn(|request: Request<Incoming>| async move {
+                    assert_eq!(request.uri().path(), path);
+                    let bytes = request.into_body().collect().await.unwrap().to_bytes();
+                    if path == "/open-apis/im/v1/messages" {
+                        let body: Value = serde_json::from_slice(&bytes).unwrap();
+                        let content: Value =
+                            serde_json::from_str(body["content"].as_str().unwrap()).unwrap();
+                        assert_eq!(body["msg_type"], "text");
+                        assert_eq!(
+                            content["text"],
+                            crate::i18n::tr(Lang::current(), "autoChannel.msgReadReceipt")
+                                .replace("{id}", "0")
+                        );
+                    }
+                    assert!(!can_exit(), "waiting for {path}");
+                    Ok::<_, Infallible>(Response::new(Full::new(bytes::Bytes::from_static(
+                        response.as_bytes(),
+                    ))))
+                });
+                hyper::server::conn::http1::Builder::new()
+                    .keep_alive(false)
+                    .serve_connection(TokioIo::new(socket), service)
+                    .await
+                    .unwrap();
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(30), serve)
+            .await
+            .expect("missing Feishu read receipt");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn feishu_commands_prevent_idle_exit_only_while_their_replies_are_in_flight() {
         use std::sync::atomic::Ordering;
         use std::time::Duration;

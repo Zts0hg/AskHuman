@@ -367,4 +367,6 @@ fn classify_input(turn: &Value, turn_id: &str, input_id: &str) -> Option<SubmitO
 #[path = "idle_tests.rs"]
 mod tests;
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) use tests::{idle_target_fixture, missing_target_fixture, preflight_fixture};
+pub(crate) use tests::{
+    active_target_fixture, idle_target_fixture, missing_target_fixture, preflight_fixture,
+};
