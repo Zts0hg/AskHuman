@@ -48,6 +48,9 @@ async fn send_status_list(
     let options = crate::select::agent_options(snapshot, &Default::default(), now_secs(), lang);
     let pages = status_pages(channel_id, crate::select::title_status(lang), options);
     let paginated = pages.len() > 1;
+    // A successful page joins this response immediately, even if a later page falls back to text.
+    let status_group = (cfg!(target_os = "macos") && channel_id == "feishu")
+        .then(|| uuid::Uuid::new_v4().to_string());
     for (title, options) in pages {
         // Each picker owns its button indices. Keep only the stable snapshot numbers for fallback.
         let numbers = paginated.then(|| options.iter().filter_map(|o| o.seq).collect::<Vec<_>>());
@@ -58,7 +61,7 @@ async fn send_status_list(
             PickerKind::Status,
             title.clone(),
             options,
-            None,
+            status_group.clone(),
             lang,
         )
         .await
@@ -471,6 +474,11 @@ pub(super) async fn handle_msg_cmd(
     lang: Lang,
     _event: &serde_json::Value,
 ) {
+    let _request = if sel.is_some() && content.is_some() {
+        state.begin_feishu_request(channel_id)
+    } else {
+        None
+    };
     // `/msg` 插话＝在该渠道主动参与 → 设为活跃槽（用户决策）。
     activate_channel_on_action(state, channel_id, config, lang).await;
     match (sel, content) {
@@ -498,7 +506,7 @@ pub(super) async fn handle_msg_cmd(
             else {
                 return;
             };
-            let text = deliver_msg(state, channel_id, &sid, &content, lang)
+            let text = deliver_explicit_msg(state, channel_id, &sid, &content, lang)
                 .unwrap_or_else(|message| message);
             let _ = reply_channel_text(channel_id, config, &text).await;
         }
@@ -602,6 +610,29 @@ pub(super) fn deliver_msg(
     content: &str,
     lang: Lang,
 ) -> Result<String, String> {
+    deliver_msg_with_receipt(state, channel_id, session_id, content, lang, None)
+}
+
+fn deliver_explicit_msg(
+    state: &Arc<ServerState>,
+    channel_id: &str,
+    session_id: &str,
+    content: &str,
+    lang: Lang,
+) -> Result<String, String> {
+    // Delivery can outlive the command's immediate acknowledgement.
+    let receipt = state.begin_feishu_request(channel_id);
+    deliver_msg_with_receipt(state, channel_id, session_id, content, lang, receipt)
+}
+
+fn deliver_msg_with_receipt(
+    state: &Arc<ServerState>,
+    channel_id: &str,
+    session_id: &str,
+    content: &str,
+    lang: Lang,
+    receipt_request: Option<FeishuRequest>,
+) -> Result<String, String> {
     let snapshot = state.agents.snapshot();
     let Some(record) = find_agent_by_session(&snapshot, session_id) else {
         return Err(super::agent_control::message_refusal("notFound", lang));
@@ -623,6 +654,7 @@ pub(super) fn deliver_msg(
         let sid = session_id.to_string();
         let text = content.to_string();
         tokio::spawn(async move {
+            let _request = receipt_request;
             let source = format!("im:{channel}");
             let message_id = uuid::Uuid::new_v4().to_string();
             let sent = super::agent_control::send(
@@ -679,6 +711,7 @@ pub(super) fn deliver_msg(
         let sid = session_id.to_string();
         let text = content.to_string();
         tokio::spawn(async move {
+            let _request = receipt_request;
             let result = crate::codex_desktop::shared()
                 .execute(crate::codex_desktop::Operation::Send {
                     session_id: sid,
@@ -1885,6 +1918,7 @@ pub(super) async fn handle_inbound(
             }
         }
         Parsed::Command(Command::Status(sel)) => {
+            let _request = state.begin_feishu_request(channel_id);
             // 状态查询是独立功能：始终响应。仅当开关开、且本次因 /status 切了活跃槽时附激活回执。
             let (switched, n) = if auto {
                 set_active_channel(state, channel_id).await
@@ -3198,13 +3232,10 @@ mod status_page_tests {
     }
 
     #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn feishu_status_pages_evict_older_queries_but_keep_pending_inputs_and_all_buttons() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = test_state(dir.path());
+    fn seed_pending_inputs(state: &ServerState, count: usize) {
         let now = now_secs();
         // Seed in memory only. Registering an input card would write the recovery file.
-        *state.select.pickers.lock().unwrap() = (1..=19)
+        *state.select.pickers.lock().unwrap() = (1..=count)
             .map(|i| PickerEntry {
                 channel: "feishu".into(),
                 message_id: format!("compose-{i}"),
@@ -3220,6 +3251,57 @@ mod status_page_tests {
                 posted_ms: now_ms(),
             })
             .collect();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_keep_a_single_page_with_twenty_pending_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_pending_inputs(&state, 20);
+        let mut messages = Vec::new();
+        let rows = snapshot(1);
+        send_to_fake_feishu(&state, &rows, &mut messages, None).await;
+        assert_status_buttons(&state, &messages, 1, &rows);
+        assert_eq!(state.select.pickers.lock().unwrap().len(), 21);
+    }
+
+    #[test]
+    fn status_pages_keep_the_ttl_and_other_channels_evict_the_oldest_picker() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.select.pickers.lock().unwrap().clear();
+        let mut page = PickerEntry {
+            channel: "feishu".into(),
+            message_id: "expired".into(),
+            kind: PickerKind::Status,
+            title: "Status".into(),
+            options: vec!["session-1".into()],
+            payload: Some("current-response".into()),
+            created_at: now_secs() - SELECT_PICKER_TTL_SECS,
+            posted_ms: 0,
+        };
+        register_picker(&state, page.clone());
+        page.channel = "telegram".into();
+        page.created_at = now_secs();
+        page.payload = None;
+        for i in 1..=21 {
+            page.message_id = format!("telegram-{i}");
+            register_picker(&state, page.clone());
+        }
+        let pickers = state.select.pickers.lock().unwrap();
+        assert_eq!(pickers.len(), 20);
+        for (i, picker) in pickers.iter().enumerate() {
+            assert_eq!(picker.message_id, format!("telegram-{}", i + 2));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_evict_older_queries_but_keep_pending_inputs_and_all_buttons() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        seed_pending_inputs(&state, 19);
         let mut messages = Vec::new();
         let single = snapshot(1);
         send_to_fake_feishu(&state, &single, &mut messages, None).await;
@@ -3231,6 +3313,27 @@ mod status_page_tests {
             let pickers = state.select.pickers.lock().unwrap();
             assert_eq!(pickers.len(), 21);
             assert!(pickers.iter().all(|p| p.message_id != "message-1"));
+        }
+
+        // Another picker may be registered independently while the user views these pages.
+        for id in ["watch-1", "watch-2"] {
+            register_picker(
+                &state,
+                PickerEntry {
+                    channel: "feishu".into(),
+                    message_id: id.into(),
+                    kind: PickerKind::Watch,
+                    title: "Watch".into(),
+                    options: vec!["session-1".into()],
+                    payload: None,
+                    created_at: now_secs(),
+                    posted_ms: now_ms(),
+                },
+            );
+            assert_status_buttons(&state, &messages, 2, &rows);
+            let pickers = state.select.pickers.lock().unwrap();
+            assert_eq!(pickers.len(), 22);
+            assert!(pickers.iter().any(|p| p.message_id == id));
         }
 
         send_to_fake_feishu(&state, &single, &mut messages, None).await;

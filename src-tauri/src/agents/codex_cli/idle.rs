@@ -18,6 +18,8 @@ pub(crate) enum SubmitOutcome {
     Working,
     Unavailable,
     Ambiguous,
+    /// No match in the loaded list. A standalone working CLI need not appear there.
+    NotListed,
     Unloaded,
     Rejected,
     /// The server may have accepted this input. Never dispatch it again.
@@ -31,6 +33,10 @@ async fn connect(home: &Path) -> Result<Connection, SubmitOutcome> {
     Connection::connect(home, "askhuman_feishu")
         .await
         .map_err(|_| SubmitOutcome::Unavailable)
+}
+
+fn nonblank(value: &Value) -> Option<&str> {
+    value.as_str().filter(|text| !text.trim().is_empty())
 }
 
 /// A successful thread/read can come from storage. Check residency separately and
@@ -49,11 +55,12 @@ async fn loaded(server: &mut Connection) -> Result<HashSet<String>, SubmitOutcom
             .as_array()
             .ok_or(SubmitOutcome::Unavailable)?
         {
-            ids.insert(value.as_str().ok_or(SubmitOutcome::Unavailable)?.to_owned());
+            let id = nonblank(value).ok_or(SubmitOutcome::Unavailable)?;
+            ids.insert(id.to_owned());
         }
         match &result["nextCursor"] {
             Value::Null => return Ok(ids),
-            Value::String(next) if !next.is_empty() && seen.insert(next.clone()) => {
+            Value::String(next) if !next.trim().is_empty() && seen.insert(next.clone()) => {
                 cursor = Some(next.clone());
             }
             _ => return Err(SubmitOutcome::Unavailable),
@@ -130,7 +137,7 @@ impl Profiles {
             .iter()
             .enumerate()
             .filter(|(_, (_, ids))| ids.contains(sid));
-        let (owner, _) = matches.next().ok_or(SubmitOutcome::Unloaded)?;
+        let (owner, _) = matches.next().ok_or(SubmitOutcome::NotListed)?;
         if matches.next().is_some() {
             return Err(SubmitOutcome::Ambiguous);
         }
@@ -180,21 +187,31 @@ async fn latest_turn(server: &mut Connection, sid: &str, view: &str) -> Option<V
         .filter(|turn| turn.get("threadId").is_none_or(|id| id == sid))
 }
 
+enum TurnState {
+    InProgress,
+    Finished,
+}
+
+fn turn_identity(turn: &Value) -> Option<(&str, TurnState)> {
+    let id = nonblank(&turn["id"])?;
+    let state = match turn["status"].as_str()? {
+        "inProgress" => TurnState::InProgress,
+        "completed" | "failed" | "interrupted" => TurnState::Finished,
+        _ => return None,
+    };
+    Some((id, state))
+}
+
 async fn preflight(server: &mut Connection, sid: &str) -> Result<String, SubmitOutcome> {
     require_idle(server, sid).await?;
     let previous = latest_turn(server, sid, "notLoaded")
         .await
         .ok_or(SubmitOutcome::Unavailable)?;
-    match previous["status"].as_str() {
-        Some("completed" | "failed" | "interrupted") => (),
-        Some("inProgress") => return Err(SubmitOutcome::Working),
-        _ => return Err(SubmitOutcome::Rejected),
+    match turn_identity(&previous) {
+        Some((id, TurnState::Finished)) => Ok(id.to_owned()),
+        Some((_, TurnState::InProgress)) => Err(SubmitOutcome::Working),
+        None => Err(SubmitOutcome::Rejected),
     }
-    previous["id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .ok_or(SubmitOutcome::Rejected)
 }
 
 /// Only an acknowledged submission can be handed off for a provisional receipt
@@ -234,7 +251,7 @@ pub(crate) async fn submit_idle(
     body: &str,
     still_allowed: impl FnOnce() -> Result<(), SubmitOutcome>,
 ) -> Result<Confirmation, SubmitOutcome> {
-    if sid.is_empty() || body.trim().is_empty() {
+    if sid.trim().is_empty() || body.trim().is_empty() {
         return Err(SubmitOutcome::Rejected);
     }
     let mut profiles = Profiles::open(homes).await?;
@@ -262,10 +279,10 @@ pub(crate) async fn submit_idle(
     if submitted.get("threadId").is_some_and(|id| id != sid) {
         return Err(SubmitOutcome::Unknown);
     }
-    let Some(turn_id) = submitted["id"].as_str() else {
+    let Some((turn_id, TurnState::InProgress)) = turn_identity(submitted) else {
         return Err(SubmitOutcome::Unknown);
     };
-    if turn_id.is_empty() || turn_id == previous || submitted["status"] != "inProgress" {
+    if turn_id == previous {
         return Err(SubmitOutcome::Unknown);
     }
     Ok(Confirmation {
@@ -315,7 +332,7 @@ async fn confirm_input(
 /// Invalid evidence ends confirmation with None. A valid snapshot that does
 /// not yet identify the input returns Some(Unknown) and permits another read.
 fn classify_input(turn: &Value, turn_id: &str, input_id: &str) -> Option<SubmitOutcome> {
-    let id = turn["id"].as_str().filter(|s| !s.trim().is_empty())?;
+    let (id, _) = turn_identity(turn)?;
     let full = match turn["itemsView"].as_str()? {
         "full" => true,
         "summary" | "notLoaded" => false,
@@ -324,12 +341,11 @@ fn classify_input(turn: &Value, turn_id: &str, input_id: &str) -> Option<SubmitO
     let mut position = SubmitOutcome::Started;
     let mut outcome = None;
     for item in turn["items"].as_array()? {
-        let kind = item["type"].as_str().filter(|s| !s.trim().is_empty())?;
+        let kind = nonblank(&item["type"])?;
         if kind == "userMessage" {
             let client_id = match &item["clientId"] {
                 Value::Null => None,
-                Value::String(value) => Some(value.as_str()),
-                _ => return None,
+                value => Some(nonblank(value)?),
             };
             if client_id == Some(input_id) && outcome.replace(position).is_some() {
                 return None;
@@ -351,4 +367,4 @@ fn classify_input(turn: &Value, turn_id: &str, input_id: &str) -> Option<SubmitO
 #[path = "idle_tests.rs"]
 mod tests;
 #[cfg(all(test, target_os = "macos"))]
-pub(crate) use tests::{idle_target_fixture, missing_target_fixture};
+pub(crate) use tests::{idle_target_fixture, missing_target_fixture, preflight_fixture};
