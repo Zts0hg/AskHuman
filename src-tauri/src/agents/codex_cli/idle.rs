@@ -1,7 +1,7 @@
 //! Short-lived connections to the local server that already owns the requested thread.
 //! This path never resumes a thread or subscribes to its app-server events.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -145,26 +145,43 @@ impl Profiles {
     }
 }
 
-pub(crate) async fn available_idle(homes: &[PathBuf], sessions: &[String]) -> HashSet<String> {
-    let mut idle = HashSet::new();
+/// A missing listing alone says nothing about a standalone working client.
+/// Preserve explicit evidence from the service for the lifetime of its work report.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ThreadState {
+    Idle,
+    Working,
+    Unloaded,
+}
+
+pub(crate) async fn inspect_threads(
+    homes: &[PathBuf],
+    sessions: &[String],
+) -> HashMap<String, ThreadState> {
+    let mut states = HashMap::new();
     if sessions.is_empty() {
-        return idle;
+        return states;
     }
     let Ok(mut profiles) = Profiles::open(homes).await else {
-        return idle;
+        return states;
     };
     let mut seen = HashSet::new();
     for sid in sessions {
         if !seen.insert(sid) {
             continue;
         }
-        if let Ok(owner) = profiles.owner(sid) {
-            if preflight(&mut profiles.0[owner].0, sid).await.is_ok() {
-                idle.insert(sid.clone());
-            }
-        }
+        let Ok(owner) = profiles.owner(sid) else {
+            continue;
+        };
+        let state = match preflight(&mut profiles.0[owner].0, sid).await {
+            Ok(_) => ThreadState::Idle,
+            Err(SubmitOutcome::Working) => ThreadState::Working,
+            Err(SubmitOutcome::Unloaded) => ThreadState::Unloaded,
+            Err(_) => continue,
+        };
+        states.insert(sid.clone(), state);
     }
-    idle
+    states
 }
 
 async fn latest_turn(server: &mut Connection, sid: &str, view: &str) -> Option<Value> {

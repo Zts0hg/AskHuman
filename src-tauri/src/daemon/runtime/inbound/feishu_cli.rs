@@ -1,6 +1,6 @@
 //! A numbered Feishu command can reach the local CLI, but no generic composer can.
 use super::*;
-use crate::agents::codex_cli::{self, SubmitOutcome};
+use crate::agents::codex_cli::{self, SubmitOutcome, ThreadState};
 use crate::development::session;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -111,8 +111,9 @@ pub(super) async fn status(state: &ServerState) -> Value {
 }
 
 type Candidates = HashMap<Vec<PathBuf>, Vec<String>>;
+type Observations = HashMap<String, ThreadState>;
 
-async fn status_with<F: std::future::Future<Output = HashSet<String>>>(
+async fn status_with<F: std::future::Future<Output = Observations>>(
     state: &ServerState,
     lookup: impl FnOnce(Candidates) -> F,
 ) -> Value {
@@ -126,7 +127,7 @@ async fn status_with<F: std::future::Future<Output = HashSet<String>>>(
         .clone()
         .filter_map(|r| {
             let sid = r["sessionId"].as_str()?;
-            Some((sid, state.agents.codex_idle_observation(sid)?))
+            Some((sid, state.agents.begin_codex_check(sid)?))
         })
         .collect();
     let mut groups = Candidates::new();
@@ -150,30 +151,26 @@ async fn status_with<F: std::future::Future<Output = HashSet<String>>>(
             groups.entry(homes).or_default().push(sid.to_owned());
         }
     }
-    let mut available = lookup(groups).await;
-    for (sid, observed) in observations {
-        if available.contains(sid) {
-            if state
-                .agents
-                .codex_idle_observation(sid)
-                .is_some_and(|current| Arc::ptr_eq(&observed, &current))
-                && !waiting(state, sid)
-            {
-                observed.store(true, Ordering::Release);
-            } else {
-                available.remove(sid);
+    let mut available = HashSet::new();
+    for (sid, status) in lookup(groups).await {
+        if let Some(&check) = observations.get(sid.as_str()) {
+            if waiting(state, &sid) || !state.agents.record_codex_check(&sid, check, status) {
+                continue;
             }
+        }
+        if status == ThreadState::Idle {
+            available.insert(sid);
         }
     }
     project(snapshot, retired, &available)
 }
 
-async fn lookup(groups: Candidates) -> HashSet<String> {
-    let mut available = HashSet::new();
+async fn lookup(groups: Candidates) -> Observations {
+    let mut states = Observations::new();
     for (homes, ids) in groups {
-        available.extend(codex_cli::available_idle(&homes, &ids).await);
+        states.extend(codex_cli::inspect_threads(&homes, &ids).await);
     }
-    available
+    states
 }
 
 fn marker(root: &Path, app: &str, sender: &str, id: &str) -> PathBuf {
@@ -316,29 +313,27 @@ async fn dispatch_in(
         Ok(homes) => homes,
         Err(reason) => return Handled::Idle(reason),
     };
-    let observed = state.agents.codex_idle_observation(sid);
+    let observed = state.agents.begin_codex_check(sid);
     let can_start = || {
-        let current = target(state, seq).ok_or(SubmitOutcome::Rejected)?;
+        let current_homes = profiles(sid);
+        let current = target(state, seq);
+        // Keep preflight evidence even if the last profile or permission check fails.
+        let same_work = observed.is_some_and(|check| {
+            state
+                .agents
+                .record_codex_check(sid, check, ThreadState::Idle)
+        });
+        let current = current.ok_or(SubmitOutcome::Rejected)?;
         if current["sessionId"] != sid
             || !eligible(&current)
             || !cli_target(&current, crate::codex_desktop::queue_send_available)
-            || profiles(sid)? != homes
+            || current_homes? != homes
             || waiting(state, sid)
             || !still_authorized()
         {
             return Err(SubmitOutcome::Rejected);
         }
-        let same_work = observed.as_ref().is_some_and(|flag| {
-            state
-                .agents
-                .codex_idle_observation(sid)
-                .is_some_and(|other| Arc::ptr_eq(flag, &other))
-        });
-        check_transition(was_working && same_work, current["state"] == "working")?;
-        if let Some(flag) = &observed {
-            flag.store(true, Ordering::Release);
-        }
-        Ok(())
+        check_transition(was_working && same_work, current["state"] == "working")
     };
     let result = match codex_cli::submit_idle(&homes, sid, body, can_start).await {
         Ok(pending) => {
@@ -356,26 +351,33 @@ async fn dispatch_in(
         }
         Err(outcome) => outcome,
     };
+    if let Some(check) = observed {
+        match result {
+            SubmitOutcome::Unloaded => {
+                state
+                    .agents
+                    .record_codex_check(sid, check, ThreadState::Unloaded);
+            }
+            SubmitOutcome::Working => {
+                state
+                    .agents
+                    .record_codex_check(sid, check, ThreadState::Working);
+            }
+            _ => {}
+        }
+    }
     // An independent working CLI may never have appeared on a shared service.
     // A missing service cannot revive an already disproved working registration.
     let unobserved = was_working
         && matches!(
             result,
             SubmitOutcome::Unavailable | SubmitOutcome::NotListed
-        )
-        && state
-            .agents
-            .codex_idle_observation(sid)
-            .is_some_and(|flag| !flag.load(Ordering::Acquire));
+        );
     if (result == SubmitOutcome::Working || unobserved)
+        && state.agents.codex_work_possible(sid)
         && target(state, seq)
             .is_some_and(|r| is_cli(&r) && r["sessionId"] == sid && r["state"] == "working")
     {
-        if result == SubmitOutcome::Working {
-            if let Some(flag) = observed {
-                flag.store(false, Ordering::Release);
-            }
-        }
         return working();
     }
     Handled::Idle(match result {
@@ -486,7 +488,10 @@ mod tests {
         state
             .agents
             .upsert_working(AgentKind::Codex, sid, None, None);
-        let view = status_with(&state, |_| async { HashSet::from([sid.to_owned()]) }).await;
+        let view = status_with(&state, |_| async {
+            HashMap::from([(sid.to_owned(), ThreadState::Idle)])
+        })
+        .await;
         assert_eq!(view[0]["state"], "idle");
         assert_eq!(state.agents.snapshot()[0]["state"], "working");
         let result = dispatch_in(
@@ -650,7 +655,7 @@ mod tests {
         let older = status_with(&state, |_| async {
             let active = status_with(&state, |_| lookup(groups)).await;
             assert_eq!(active[0]["state"], "working");
-            HashSet::from([sid.to_owned()])
+            HashMap::from([(sid.to_owned(), ThreadState::Idle)])
         })
         .await;
         server.await.unwrap();
@@ -667,6 +672,39 @@ mod tests {
         .await;
         assert!(matches!(result, Handled::Reply(_)));
         assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
+    async fn a_late_working_result_cannot_undo_a_newer_refusal() {
+        for status in [ThreadState::Unloaded, ThreadState::Idle] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let config = configured(&state);
+            let sid = "overlapping";
+            state
+                .agents
+                .upsert_working(AgentKind::Codex, sid, None, None);
+            status_with(&state, |_| async {
+                status_with(&state, |_| async {
+                    HashMap::from([(sid.to_owned(), status)])
+                })
+                .await;
+                HashMap::from([(sid.to_owned(), ThreadState::Working)])
+            })
+            .await;
+            let result = dispatch(
+                &state,
+                &config,
+                &event("later"),
+                1,
+                "hello",
+                Lang::En,
+                dir.path(),
+            )
+            .await;
+            assert_eq!(state.interject.pending_count(sid), 0);
+            assert!(matches!(result, Handled::Idle(SubmitOutcome::Unavailable)));
+        }
     }
 
     #[tokio::test]
@@ -687,7 +725,7 @@ mod tests {
                 None,
                 now_secs(),
             );
-            HashSet::from([sid.to_owned()])
+            HashMap::from([(sid.to_owned(), ThreadState::Idle)])
         })
         .await;
         assert_eq!(view[0]["state"], "working");
@@ -909,7 +947,7 @@ mod tests {
         );
         let result = status_with(&state, |_| async {
             assert!(state.agents.ttl_sweep());
-            HashSet::new()
+            Observations::new()
         })
         .await;
         assert_eq!(result[0]["state"], "idle");

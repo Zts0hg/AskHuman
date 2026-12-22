@@ -8,7 +8,7 @@ pub(crate) use idle::{
     active_target_fixture, idle_target_fixture, missing_target_fixture, preflight_fixture,
 };
 #[cfg(target_os = "macos")]
-pub(crate) use idle::{available_idle, submit_idle, SubmitOutcome};
+pub(crate) use idle::{inspect_threads, submit_idle, SubmitOutcome, ThreadState};
 
 use std::path::Path;
 #[cfg(unix)]
