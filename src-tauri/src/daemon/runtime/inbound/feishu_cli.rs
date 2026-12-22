@@ -823,6 +823,159 @@ mod tests {
         server.await.unwrap();
     }
 
+    fn retire(state: &ServerState, sid: &str) {
+        state.agents.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnEnd,
+            sid,
+            None,
+            None,
+            now_secs() - 7200,
+        );
+        assert!(state.agents.ttl_sweep());
+        assert_eq!(target(state, 1).unwrap()["state"], "ended");
+    }
+
+    #[tokio::test]
+    async fn a_card_unload_prevents_a_retired_thread_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::preflight_fixture();
+        retire(&state, sid);
+        let first = std::cell::Cell::new(true);
+        let profiles = |_: &str| {
+            if !first.replace(false) {
+                observed(
+                    &state,
+                    sid,
+                    state.agents.begin_codex_check(sid),
+                    ThreadState::Unloaded,
+                );
+            }
+            Ok(vec![home.path().to_owned()])
+        };
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("retired-unload"),
+            1,
+            "hello",
+            Lang::En,
+            (dir.path(), profiles),
+        )
+        .await;
+        server.await.unwrap();
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unloaded)));
+    }
+
+    #[tokio::test]
+    async fn retired_idle_projection_cannot_outlive_new_work_or_unload() {
+        for new_work in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let sid = "retired";
+            retire(&state, sid);
+            let view = status_with(&state, |_| async {
+                let idle = observed(
+                    &state,
+                    sid,
+                    state.agents.begin_codex_check(sid),
+                    ThreadState::Idle,
+                );
+                assert!(idle.contains_key(sid));
+                if new_work {
+                    state
+                        .agents
+                        .upsert_working(AgentKind::Codex, sid, None, None);
+                } else {
+                    observed(
+                        &state,
+                        sid,
+                        state.agents.begin_codex_check(sid),
+                        ThreadState::Unloaded,
+                    );
+                }
+                idle
+            })
+            .await;
+            assert_ne!(view[0]["state"], "idle");
+        }
+    }
+
+    async fn observe_while_waiting(status: ThreadState) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "waiting";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let task: TaskRequest = serde_json::from_value(json!({
+            "message": {"text":"Test question","files":[]},
+            "questions":[{"message":"Continue?","predefinedOptions":[]}],
+            "isMarkdown":true,"source":"Codex","lang":"en","project":"/tmp/project",
+            "agentKind":"codex","agentSessionId":sid
+        }))
+        .unwrap();
+        let view = status_with(&state, |_| async {
+            let check = state.agents.begin_codex_check(sid);
+            let (entry, _rx) = state.registry.create(task, None);
+            assert!(state.registry.waiting_for_session(sid));
+            let rows = observed(&state, sid, check, status);
+            assert!(state.registry.waiting_for_session(sid));
+            assert!(rows.is_empty());
+            state.registry.remove(&entry.request_id);
+            rows
+        })
+        .await;
+        assert_eq!(view[0]["state"], "working");
+        assert!(!state.registry.waiting_for_session(sid));
+        let result = dispatch(
+            &state,
+            &config,
+            &event("after-wait"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(result, Handled::Idle(SubmitOutcome::Unavailable)));
+        state.agents.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnStart,
+            sid,
+            None,
+            None,
+            now_secs(),
+        );
+        let fresh = dispatch(
+            &state,
+            &config,
+            &event("fresh-work"),
+            1,
+            "hello",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(matches!(fresh, Handled::Reply(_)));
+        assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
+    async fn a_pending_request_does_not_hide_an_unload() {
+        observe_while_waiting(ThreadState::Unloaded).await;
+    }
+
+    #[tokio::test]
+    async fn a_pending_request_does_not_hide_a_finished_turn() {
+        observe_while_waiting(ThreadState::Idle).await;
+    }
+
     #[tokio::test]
     async fn a_newer_unload_overrides_an_idle_send_before_the_write() {
         let dir = tempfile::tempdir().unwrap();

@@ -3945,6 +3945,11 @@ mod tests {
         }
         assert!(!r.knows_session(AgentKind::Codex, sid));
         assert_eq!(r.retired_codex_cli(), candidates);
+        let earlier = r.begin_codex_check(sid).unwrap();
+        let newer = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, newer, ThreadState::Unloaded));
+        assert!(!r.record_codex_check(sid, earlier, ThreadState::Idle));
+        assert!(r.with_codex_work(sid, || ()).is_err());
         assert_eq!(r.working_count(), 0);
         assert_eq!(r.idle_count(), 0);
         r.apply_event(
