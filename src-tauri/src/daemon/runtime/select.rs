@@ -1034,13 +1034,17 @@ pub(super) async fn handle_select_card_action(
         }
         PickerKind::Status => {
             // 单选卡不动：先空 ACK，再回纯文本详情（可继续点其它 agent）。
-            let _request = state.begin_feishu_request(channel_id);
+            let request = state.begin_feishu_request(channel_id);
             let _ = ack.send(None);
-            let snapshot = status_snapshot(state, channel_id).await;
-            let text = status_detail_by_session(&snapshot, &session_id, channel_id, lang);
-            let _ = reply_channel_text(channel_id, &config, &text).await;
-            // 卡片点『查看』＝在该渠道操作 → 设为活跃槽（补齐与 /status 文本命令的一致性）。
-            activate_channel_on_action(state, channel_id, &config, lang).await;
+            let state = state.clone();
+            let channel = channel_id.to_owned();
+            finish_status_action(request, async move {
+                let snapshot = status_snapshot(&state, &channel).await;
+                let text = status_detail_by_session(&snapshot, &session_id, &channel, lang);
+                let _ = reply_channel_text(&channel, &config, &text).await;
+                activate_channel_on_action(&state, &channel, &config, lang).await;
+            })
+            .await;
         }
         PickerKind::Unwatch => {
             select_pick_unwatch(state, channel_id, &mid, &session_id, &config, lang, ack).await;
@@ -1117,6 +1121,53 @@ pub(super) async fn handle_select_card_action(
             .await;
             activate_channel_on_action(state, channel_id, &config, lang).await;
         }
+    }
+}
+
+// A CLI lookup can outlast another card's ACK window on the same Feishu route.
+// Only macOS Feishu has a request guard to keep the detached reply alive.
+async fn finish_status_action(
+    request: Option<FeishuRequest>,
+    action: impl std::future::Future<Output = ()> + Send + 'static,
+) {
+    if let Some(request) = request {
+        tokio::spawn(async move {
+            let _request = request;
+            action.await;
+        });
+    } else {
+        action.await;
+    }
+}
+
+#[tokio::test]
+async fn only_macos_feishu_frees_the_card_route_while_status_is_loading() {
+    use tokio::sync::oneshot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let before = state.active.load(Ordering::SeqCst);
+    for channel in ["feishu", "slack"] {
+        let detached = cfg!(target_os = "macos") && channel == "feishu";
+        let request = state.begin_feishu_request(channel);
+        let (started, loading) = oneshot::channel();
+        let (resume, paused) = oneshot::channel();
+        let (sent, finished) = oneshot::channel();
+        let route = tokio::spawn(finish_status_action(request, async move {
+            started.send(()).unwrap();
+            paused.await.unwrap();
+            sent.send(()).unwrap();
+        }));
+        loading.await.unwrap();
+        assert_eq!(route.is_finished(), detached);
+        assert_eq!(
+            state.active.load(Ordering::SeqCst),
+            before + usize::from(detached)
+        );
+        resume.send(()).unwrap();
+        route.await.unwrap();
+        finished.await.unwrap();
+        assert_eq!(state.active.load(Ordering::SeqCst), before);
     }
 }
 

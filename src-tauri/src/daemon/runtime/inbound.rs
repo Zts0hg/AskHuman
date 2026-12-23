@@ -494,8 +494,9 @@ pub(super) async fn handle_msg_cmd(
                         feishu_cli::send_idle_receipt(config, outcome, lang).await;
                         return;
                     }
-                    feishu_cli::Handled::Reply(text) => {
-                        let _ = reply_channel_text(channel_id, config, &text).await;
+                    feishu_cli::Handled::Reply(text, queued) => {
+                        send_explicit_reply(queued, reply_channel_text(channel_id, config, &text))
+                            .await;
                         return;
                     }
                     feishu_cli::Handled::Silent => return,
@@ -506,9 +507,9 @@ pub(super) async fn handle_msg_cmd(
             else {
                 return;
             };
-            let text = deliver_explicit_msg(state, channel_id, &sid, &content, lang)
-                .unwrap_or_else(|message| message);
-            let _ = reply_channel_text(channel_id, config, &text).await;
+            let (text, queued) = deliver_explicit_msg(state, channel_id, &sid, &content, lang)
+                .unwrap_or_else(|message| (message, None));
+            send_explicit_reply(queued, reply_channel_text(channel_id, config, &text)).await;
         }
         // Open a composer for a messageable session, or show its pending queue.
         (Some(_), None) => {
@@ -611,6 +612,90 @@ pub(super) fn deliver_msg(
     lang: Lang,
 ) -> Result<String, String> {
     deliver_msg_with_receipt(state, channel_id, session_id, content, lang, None)
+        .map(|(text, _)| text)
+}
+
+pub(super) type PendingReceipts = Vec<tokio::sync::watch::Receiver<()>>;
+
+/// Only the owner of a pending count holds its sender. Closing it releases
+/// every later count and read, including when a request fails or is cancelled.
+struct QueuedReceipt {
+    state: Arc<ServerState>,
+    session_id: String,
+    done: tokio::sync::watch::Sender<()>,
+    earlier: PendingReceipts,
+}
+
+#[cfg(target_os = "macos")]
+impl QueuedReceipt {
+    fn append(
+        state: &Arc<ServerState>,
+        session_id: &str,
+        append: impl FnOnce() -> usize,
+    ) -> (usize, Option<Self>) {
+        let mut sessions = state.feishu_queued.lock().unwrap();
+        let count = append();
+        if count == 0 {
+            return (0, None);
+        }
+        let (done, wait) = tokio::sync::watch::channel(());
+        let pending = sessions.entry(session_id.to_owned()).or_default();
+        let earlier = pending.clone();
+        pending.push(wait);
+        drop(sessions);
+        let receipt = Self {
+            state: state.clone(),
+            session_id: session_id.to_owned(),
+            done,
+            earlier,
+        };
+        (count, Some(receipt))
+    }
+}
+
+/// Keep the in-memory dequeue and its receipt snapshot indivisible with respect
+/// to explicit appends. A later batch may arrive during the IPC write.
+pub(super) fn take_with_receipts<T>(
+    state: &ServerState,
+    session_id: &str,
+    take: impl FnOnce() -> T,
+) -> (T, PendingReceipts) {
+    if !cfg!(target_os = "macos") {
+        return (take(), Vec::new());
+    }
+    let sessions = state.feishu_queued.lock().unwrap();
+    let result = take();
+    let pending = sessions.get(session_id).cloned().unwrap_or_default();
+    (result, pending)
+}
+
+impl Drop for QueuedReceipt {
+    fn drop(&mut self) {
+        let own = self.done.subscribe();
+        let mut sessions = self.state.feishu_queued.lock().unwrap();
+        if let Some(pending) = sessions.get_mut(&self.session_id) {
+            pending.retain(|receipt| !receipt.same_channel(&own));
+            if pending.is_empty() {
+                sessions.remove(&self.session_id);
+            }
+        }
+    }
+}
+
+async fn wait_for_queued(pending: &mut [tokio::sync::watch::Receiver<()>]) {
+    for receipt in pending {
+        let _ = receipt.changed().await;
+    }
+}
+
+async fn send_explicit_reply(
+    mut queued: Option<QueuedReceipt>,
+    send: impl std::future::Future<Output = Result<(), String>>,
+) {
+    if let Some(receipt) = &mut queued {
+        wait_for_queued(&mut receipt.earlier).await;
+    }
+    let _ = send.await;
 }
 
 fn deliver_explicit_msg(
@@ -619,7 +704,7 @@ fn deliver_explicit_msg(
     session_id: &str,
     content: &str,
     lang: Lang,
-) -> Result<String, String> {
+) -> Result<(String, Option<QueuedReceipt>), String> {
     // Delivery can outlive the command's immediate acknowledgement.
     let receipt = state.begin_feishu_request(channel_id);
     deliver_msg_with_receipt(state, channel_id, session_id, content, lang, receipt)
@@ -632,7 +717,7 @@ fn deliver_msg_with_receipt(
     content: &str,
     lang: Lang,
     receipt_request: Option<FeishuRequest>,
-) -> Result<String, String> {
+) -> Result<(String, Option<QueuedReceipt>), String> {
     let snapshot = state.agents.snapshot();
     let Some(record) = find_agent_by_session(&snapshot, session_id) else {
         return Err(super::agent_control::message_refusal("notFound", lang));
@@ -700,7 +785,10 @@ fn deliver_msg_with_receipt(
             };
             let _ = reply_channel_text(&channel, &state.config_snapshot(), &receipt).await;
         });
-        return Ok(crate::i18n::tr(lang, "autoChannel.msgSubmitting").into());
+        return Ok((
+            crate::i18n::tr(lang, "autoChannel.msgSubmitting").into(),
+            None,
+        ));
     }
     if crate::codex_desktop::shared()
         .session(session_id)
@@ -732,7 +820,10 @@ fn deliver_msg_with_receipt(
             };
             let _ = reply_channel_text(&channel, &state.config_snapshot(), &receipt).await;
         });
-        return Ok(crate::i18n::tr(lang, "autoChannel.msgSubmitting").into());
+        return Ok((
+            crate::i18n::tr(lang, "autoChannel.msgSubmitting").into(),
+            None,
+        ));
     }
     let append = || {
         state
@@ -740,25 +831,28 @@ fn deliver_msg_with_receipt(
             .append(session_id, content, Vec::new(), Some(channel_id))
     };
     #[cfg(target_os = "macos")]
-    let n = if receipt_request.is_some()
+    let (n, queued) = if receipt_request.is_some()
         && feishu_cli::cli_target(record, crate::codex_desktop::queue_send_available)
     {
         state
             .agents
-            .with_codex_work(session_id, append)
+            .with_codex_work(session_id, || {
+                QueuedReceipt::append(state, session_id, append)
+            })
             .map_err(|status| feishu_cli::work_refusal(status, lang))?
     } else {
-        append()
+        (append(), None)
     };
     #[cfg(not(target_os = "macos"))]
-    let n = append();
+    let (n, queued) = (append(), None);
     state.interject.persist();
     broadcast_agents_state(state);
-    Ok(if n == 0 {
+    let text = if n == 0 {
         crate::i18n::tr(lang, "autoChannel.msgDeliveredNow").to_string()
     } else {
         crate::i18n::tr(lang, "autoChannel.msgQueued").replace("{n}", &n.to_string())
-    })
+    };
+    Ok((text, queued))
 }
 
 /// 排队插话被消费后，给各来源渠道回推一条「已阅读」回执（编号按当前快照现算）。仅在有待回执
@@ -767,6 +861,7 @@ pub(super) fn spawn_read_receipts(
     state: &Arc<ServerState>,
     session_id: &str,
     channels: Vec<String>,
+    pending: PendingReceipts,
 ) {
     if channels.is_empty() {
         return;
@@ -777,14 +872,30 @@ pub(super) fn spawn_read_receipts(
         .lock()
         .unwrap()
         .push((session_id.to_owned(), channels.clone()));
+    tokio::spawn(read_receipts(
+        state,
+        session_id,
+        channels,
+        pending,
+        reply_channel_text,
+    ));
+}
+
+fn read_receipts(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    channels: Vec<String>,
+    mut pending: PendingReceipts,
+    send: impl AsyncFn(&str, &AppConfig, &str) -> Result<(), String>,
+) -> impl std::future::Future<Output = ()> {
     // Queueing is complete. Protect the separate read notification from the
     // moment the hook hands it off until Feishu responds or the task is dropped.
-    let mut receipt = channels
+    let feishu = channels
         .iter()
         .find_map(|ch| state.begin_feishu_request(ch));
     let state = state.clone();
     let session_id = session_id.to_string();
-    tokio::spawn(async move {
+    async move {
         let lang = Lang::current();
         let snapshot = state.agents.snapshot();
         let seq = find_agent_by_session(&snapshot, &session_id)
@@ -793,24 +904,132 @@ pub(super) fn spawn_read_receipts(
         let text =
             crate::i18n::tr(lang, "autoChannel.msgReadReceipt").replace("{id}", &seq.to_string());
         let config = state.config_snapshot();
-        for ch in channels {
-            // A phone is told through its gateway; it words the receipt itself.
-            if let Some(phone_id) = super::ios_agents::receipt_phone(&ch) {
-                let key = find_agent_by_session(&snapshot, &session_id)
-                    .and_then(|rec| rec.get("kind").and_then(|v| v.as_str()))
-                    .and_then(AgentKind::parse)
-                    .map(|kind| super::ios_agents::agent_key(kind, &session_id));
-                if let (Some(key), Some(gateway)) = (key, ios_gateway(&state)) {
-                    gateway.interject_consumed(phone_id, &key);
+        let separate = feishu.is_some();
+        let read = async {
+            if let Some(_request) = feishu {
+                wait_for_queued(&mut pending).await;
+                let _ = send("feishu", &config, &text).await;
+            }
+        };
+        let others = async {
+            for ch in channels {
+                if separate && ch == "feishu" {
+                    continue;
                 }
-                continue;
+                // A phone is told through its gateway; it words the receipt itself.
+                if let Some(phone_id) = super::ios_agents::receipt_phone(&ch) {
+                    let key = find_agent_by_session(&snapshot, &session_id)
+                        .and_then(|rec| rec.get("kind").and_then(|v| v.as_str()))
+                        .and_then(AgentKind::parse)
+                        .map(|kind| super::ios_agents::agent_key(kind, &session_id));
+                    if let (Some(key), Some(gateway)) = (key, ios_gateway(&state)) {
+                        gateway.interject_consumed(phone_id, &key);
+                    }
+                    continue;
+                }
+                let _ = send(&ch, &config, &text).await;
             }
-            let _ = reply_channel_text(&ch, &config, &text).await;
-            if ch == "feishu" {
-                drop(receipt.take());
-            }
-        }
-    });
+        };
+        tokio::join!(read, others);
+    }
+}
+
+// Drive exactly one poll at each boundary with no timers or executor races.
+#[cfg(all(test, target_os = "macos"))]
+fn receipt_ready(send: std::pin::Pin<&mut impl std::future::Future<Output = ()>>) -> bool {
+    use std::task::{Context, Waker};
+    send.poll(&mut Context::from_waker(Waker::noop()))
+        .is_ready()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn feishu_read_waits_for_every_queued_reply_without_holding_other_channels() {
+    use crate::agents::interject::PollOutcome;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let sid = "working";
+    state
+        .agents
+        .upsert_working(AgentKind::Codex, sid, None, None);
+    let queue = || deliver_explicit_msg(&state, "feishu", sid, "hello", Lang::En).unwrap();
+    let first = queue();
+    let second = queue();
+    state
+        .interject
+        .append(sid, "world", Vec::new(), Some("slack"));
+    let (outcome, pending) = take_with_receipts(&state, sid, || state.interject.poll(sid));
+    let PollOutcome::Message {
+        receipt_channels, ..
+    } = outcome
+    else {
+        panic!("the hook must not wait for a receipt")
+    };
+    assert_eq!(receipt_channels, ["feishu", "slack"]);
+    // A new append while the hook is writing to IPC belongs to the next batch.
+    let _later = queue();
+    let sent = Mutex::new(Vec::new());
+    let active = state.active.load(Ordering::SeqCst);
+    let mut reads = Box::pin(read_receipts(
+        &state,
+        sid,
+        receipt_channels,
+        pending,
+        async |ch: &str, _: &AppConfig, _: &str| {
+            sent.lock().unwrap().push(ch.to_owned());
+            Ok(())
+        },
+    ));
+    for reply in [second, first] {
+        assert!(
+            !receipt_ready(reads.as_mut()),
+            "read sent while a queued reply is outstanding"
+        );
+        assert_eq!(state.active.load(Ordering::SeqCst), active + 1);
+        assert_eq!(*sent.lock().unwrap(), ["slack"]);
+        drop(reply);
+    }
+    assert!(
+        receipt_ready(reads.as_mut()),
+        "read waited for an unconsumed append"
+    );
+    assert_eq!(state.active.load(Ordering::SeqCst), active);
+    assert_eq!(*sent.lock().unwrap(), ["slack", "feishu"]);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn feishu_queue_replies_survive_a_cancelled_predecessor_and_a_failed_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    for sid in ["one", "other"] {
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+    }
+    let queue = |sid| {
+        deliver_explicit_msg(&state, "feishu", sid, "hello", Lang::En)
+            .unwrap()
+            .1
+    };
+    let mut first = Box::pin(send_explicit_reply(queue("one"), std::future::pending()));
+    assert!(!receipt_ready(first.as_mut()));
+    let middle = queue("one");
+    let mut failed = Box::pin(send_explicit_reply(queue("one"), async {
+        Err("offline".into())
+    }));
+    let mut last = Box::pin(send_explicit_reply(queue("one"), async { Ok(()) }));
+    let mut other = Box::pin(send_explicit_reply(queue("other"), async { Ok(()) }));
+    assert!(receipt_ready(other.as_mut()));
+    assert!(!receipt_ready(failed.as_mut()));
+    drop(middle);
+    assert!(!receipt_ready(failed.as_mut()));
+    drop(first);
+    assert!(!receipt_ready(last.as_mut()));
+    assert!(receipt_ready(failed.as_mut()));
+    assert!(receipt_ready(last.as_mut()));
+    assert!(state.feishu_queued.lock().unwrap().is_empty());
 }
 
 /// `/msg <编号>`（无内容）回显该 agent 待送达全文（无则「暂无待送达」）。

@@ -491,6 +491,7 @@ fn state_inheriting(inherited: Arc<Inherited>) -> Arc<ServerState> {
         agent_controls: crate::agents::control::ControlStore::load(),
         antigravity_trees: Default::default(),
         interject: crate::agents::interject::InterjectStore::new(),
+        feishu_queued: Mutex::default(),
         interject_receipt_trace: Mutex::new(Vec::new()),
         away: crate::daemon::away::AwayEngine::in_memory(),
         side_bindings: Default::default(),
