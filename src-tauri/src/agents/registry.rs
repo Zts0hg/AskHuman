@@ -159,6 +159,15 @@ struct Persisted {
     ended: Vec<AgentRecord>,
 }
 
+fn remember_closed_turn(ids: &mut VecDeque<String>, id: &str) {
+    if !ids.iter().any(|known| known == id) {
+        ids.push_back(id.to_owned());
+    }
+    while ids.len() > 16 {
+        ids.pop_front();
+    }
+}
+
 /// Display fields for a numbered CLI candidate. Only the local Codex server can establish
 /// whether its thread is still loaded and available for a Feishu command.
 #[cfg(target_os = "macos")]
@@ -214,6 +223,10 @@ struct Inner {
     codex_checks: HashMap<String, CodexChecks>,
     #[cfg(target_os = "macos")]
     next_codex_check: u64,
+    // Keep only recent closed identities across history eviction or a missed end hook.
+    // Feishu inspection must not rewrite or persist the ordinary session record.
+    #[cfg(target_os = "macos")]
+    closed_codex_turns: HashMap<String, VecDeque<String>>,
 }
 
 impl Inner {
@@ -720,6 +733,18 @@ impl AgentRegistry {
             let effective_turn_id = authoritative_turn_id
                 .then_some(())
                 .and(observation.turn_id.as_deref());
+            #[cfg(target_os = "macos")]
+            if kind == AgentKind::Codex
+                && matches!(event, LifecycleEvent::TurnStart | LifecycleEvent::Activity)
+                && observation.turn_id.as_ref().is_some_and(|id| {
+                    inner
+                        .closed_codex_turns
+                        .get(session_id)
+                        .is_some_and(|ids| ids.contains(id))
+                })
+            {
+                return AppliedObservation::default();
+            }
             let existing = inner
                 .active
                 .iter()
@@ -1005,21 +1030,22 @@ impl AgentRegistry {
                             });
                     }
                     if let Some(id) = result.turn_id.as_ref() {
-                        if !record.closed_turn_ids.contains(id) {
-                            record.closed_turn_ids.push_back(id.clone());
-                        }
-                        while record.closed_turn_ids.len() > 16 {
-                            record.closed_turn_ids.pop_front();
-                        }
+                        remember_closed_turn(&mut record.closed_turn_ids, id);
                     }
                     changed |= record.last_turn_result.as_ref() != Some(&result);
                     record.last_turn_result = Some(result);
+                } else if cfg!(target_os = "macos") && kind == AgentKind::Codex {
+                    if let Some(id) = effective_turn_id.or(record.active_turn_id.as_deref()) {
+                        remember_closed_turn(&mut record.closed_turn_ids, id);
+                    }
                 }
                 record.active_turn_id = None;
             }
         }
         #[cfg(target_os = "macos")]
-        if kind == AgentKind::Codex && event != LifecycleEvent::SessionStart && !same_turn_activity
+        if kind == AgentKind::Codex
+            && matches!(event, LifecycleEvent::TurnStart | LifecycleEvent::Activity)
+            && !same_turn_activity
         {
             inner.codex_checks.remove(session_id);
         }
@@ -1058,6 +1084,11 @@ impl AgentRegistry {
                 ));
                 r.pending_turn_result = None;
                 if let Some(turn_id) = r.active_turn_id.take() {
+                    // SessionEnd can precede the last tool hook or even replace TurnEnd.
+                    #[cfg(target_os = "macos")]
+                    if kind == AgentKind::Codex {
+                        remember_closed_turn(&mut r.closed_turn_ids, &turn_id);
+                    }
                     if r.last_turn_result.is_none() {
                         r.last_turn_result = Some(TurnResult {
                             notify: None,
@@ -1107,6 +1138,7 @@ impl AgentRegistry {
         if kind == AgentKind::Codex {
             inner.evicted_codex_cli.remove(session_id);
             inner.codex_checks.remove(session_id);
+            inner.closed_codex_turns.remove(session_id);
         }
         let before = inner.active.len() + inner.ended.len();
         inner
@@ -2321,10 +2353,16 @@ impl AgentRegistry {
         Some(check)
     }
 
-    /// Only definitive observations supersede earlier evidence. A late reply
+    /// A later check can block submission before it finishes. A late reply
     /// from a prior generation cannot be used even when the two states agree.
     #[cfg(target_os = "macos")]
-    pub(crate) fn record_codex_check(&self, sid: &str, check: u64, state: ThreadState) -> bool {
+    pub(crate) fn record_codex_check(
+        &self,
+        sid: &str,
+        check: u64,
+        state: ThreadState,
+        finished: Option<&str>,
+    ) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let Some(checks) = inner.codex_checks.get_mut(sid) else {
             return false;
@@ -2338,6 +2376,12 @@ impl AgentRegistry {
             }
         }
         checks.latest = Some((check, state));
+        if let Some(id) = finished {
+            remember_closed_turn(
+                inner.closed_codex_turns.entry(sid.to_owned()).or_default(),
+                id,
+            );
+        }
         true
     }
 
@@ -2362,6 +2406,29 @@ impl AgentRegistry {
             return Err(ThreadState::Idle);
         }
         Ok(append())
+    }
+
+    /// A delayed tool poll must not consume a different turn's interjections.
+    /// Take from the in-memory queue here and answer the hook after unlocking.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_codex_turn<T>(
+        &self,
+        sid: &str,
+        turn: &str,
+        take: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let inner = self.inner.lock().unwrap();
+        let current = inner.active.iter().any(|record| {
+            record.kind == AgentKind::Codex
+                && record.session_id == sid
+                && record.state == AgentState::Working
+                && record.active_turn_id.as_deref() == Some(turn)
+        });
+        let closed = inner
+            .closed_codex_turns
+            .get(sid)
+            .is_some_and(|ids| ids.iter().any(|id| id == turn));
+        (current && !closed).then(take)
     }
 
     /// A concurrent operation can supersede a result before display or submission.
@@ -2581,6 +2648,13 @@ fn trim_ended(inner: &mut Inner, now_ms: u64) {
         #[cfg(target_os = "macos")]
         if !keep[index] && inner.next_seq != 0 {
             if let Some(candidate) = RetiredCodexCli::candidate(_record) {
+                for id in &_record.closed_turn_ids {
+                    let ids = inner
+                        .closed_codex_turns
+                        .entry(_record.session_id.clone())
+                        .or_default();
+                    remember_closed_turn(ids, id);
+                }
                 inner
                     .evicted_codex_cli
                     .insert(_record.session_id.clone(), candidate);
@@ -3027,6 +3101,81 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn session_end_does_not_let_late_work_reopen_the_closed_turn() {
+        for event in [LifecycleEvent::TurnStart, LifecycleEvent::Activity] {
+            let r = reg();
+            let sid = "closed";
+            let start = |event, id| {
+                let mut report = observed(id, None);
+                report.tool_finished = event == LifecycleEvent::Activity;
+                r.apply_observed(AgentKind::Codex, event, sid, None, None, 100, Some(&report))
+            };
+            assert!(start(LifecycleEvent::TurnStart, "prior").accepted);
+            r.apply_event(
+                AgentKind::Codex,
+                LifecycleEvent::SessionEnd,
+                sid,
+                None,
+                None,
+                100,
+            );
+            let check = r.begin_codex_check(sid).unwrap();
+            assert!(r.record_codex_check(sid, check, ThreadState::Unloaded, None));
+            assert!(!start(event, "prior").accepted);
+            for i in 0..MAX_ENDED {
+                r.apply_event(
+                    AgentKind::Claude,
+                    LifecycleEvent::SessionEnd,
+                    &format!("other-{i}"),
+                    None,
+                    None,
+                    0,
+                );
+            }
+            assert!(!r.knows_session(AgentKind::Codex, sid));
+            assert!(!start(event, "prior").accepted);
+            assert!(r.with_codex_work(sid, || ()).is_err());
+            assert!(start(LifecycleEvent::TurnStart, "new").accepted);
+            assert!(r.with_codex_work(sid, || ()).is_ok());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_finished_server_turn_cannot_revive_an_anonymous_work_report() {
+        let r = reg();
+        let (home, server, sid) = crate::agents::codex_cli::preflight_fixture();
+        r.upsert_working(AgentKind::Codex, sid, None, None);
+        crate::agents::codex_cli::inspect_threads(
+            &[home.path().to_owned()],
+            &[sid.to_owned()],
+            |id| r.begin_codex_check(id).unwrap(),
+            |id, check, status, finished| {
+                assert!(r.record_codex_check(id, check, status, finished));
+            },
+        )
+        .await;
+        server.await.unwrap();
+        let apply = |event, id| {
+            let mut report = observed(id, None);
+            report.tool_finished = event == LifecycleEvent::Activity;
+            r.apply_observed(AgentKind::Codex, event, sid, None, None, 100, Some(&report))
+        };
+        assert!(!apply(LifecycleEvent::Activity, "previous").accepted);
+        assert!(!apply(LifecycleEvent::TurnStart, "previous").accepted);
+        assert!(r.with_codex_work(sid, || ()).is_err());
+        assert!(apply(LifecycleEvent::TurnStart, "new").accepted);
+        assert!(!apply(LifecycleEvent::Activity, "previous").accepted);
+        assert!(r.with_codex_work(sid, || ()).is_ok());
+        assert!(r.with_codex_turn(sid, "previous", || ()).is_none());
+        assert_eq!(r.with_codex_turn(sid, "new", || 1), Some(1));
+        assert!(apply(LifecycleEvent::TurnEnd, "new").accepted);
+        assert!(!apply(LifecycleEvent::Activity, "new").accepted);
+        assert!(r.with_codex_turn(sid, "new", || ()).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn a_late_tool_report_for_the_same_turn_cannot_restore_disproved_work() {
         let r = reg();
         let sid = "delayed-hook";
@@ -3043,7 +3192,7 @@ mod tests {
         };
         assert!(apply(LifecycleEvent::TurnStart, &observed("prior", None)).accepted);
         let check = r.begin_codex_check(sid).unwrap();
-        assert!(r.record_codex_check(sid, check, ThreadState::Idle));
+        assert!(r.record_codex_check(sid, check, ThreadState::Idle, None));
         let mut late = observed("prior", None);
         late.tool_finished = true;
         for turn in [Some("prior".to_owned()), None] {
@@ -3053,7 +3202,7 @@ mod tests {
         }
         assert!(apply(LifecycleEvent::TurnStart, &observed("new", None)).accepted);
         assert!(r.with_codex_work(sid, || ()).is_ok());
-        assert!(!r.record_codex_check(sid, check, ThreadState::Idle));
+        assert!(!r.record_codex_check(sid, check, ThreadState::Idle, None));
     }
 
     #[test]
@@ -3938,7 +4087,7 @@ mod tests {
         assert!(r.retired_codex_cli().is_empty());
         let before_expiry = r.begin_codex_check(sid).unwrap();
         assert!(r.ttl_sweep());
-        assert!(r.record_codex_check(sid, before_expiry, ThreadState::Idle));
+        assert!(r.record_codex_check(sid, before_expiry, ThreadState::Idle, None));
         let candidates = r.retired_codex_cli();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0]["kind"], "codex");
@@ -3967,8 +4116,8 @@ mod tests {
         );
         let earlier = r.begin_codex_check(sid).unwrap();
         let newer = r.begin_codex_check(sid).unwrap();
-        assert!(r.record_codex_check(sid, newer, ThreadState::Unloaded));
-        assert!(!r.record_codex_check(sid, earlier, ThreadState::Idle));
+        assert!(r.record_codex_check(sid, newer, ThreadState::Unloaded, None));
+        assert!(!r.record_codex_check(sid, earlier, ThreadState::Idle, None));
         assert!(r.with_codex_work(sid, || ()).is_err());
         assert_eq!(r.working_count(), 0);
         assert_eq!(r.idle_count(), 0);
@@ -3985,8 +4134,8 @@ mod tests {
         assert_eq!(r.working_count(), 1);
         let fresh = r.begin_codex_check(sid).unwrap();
         assert!(r.with_codex_work(sid, || ()).is_ok());
-        assert!(!r.record_codex_check(sid, newer, ThreadState::Unloaded));
-        assert!(r.record_codex_check(sid, fresh, ThreadState::Idle));
+        assert!(!r.record_codex_check(sid, newer, ThreadState::Unloaded, None));
+        assert!(r.record_codex_check(sid, fresh, ThreadState::Idle, None));
         assert_eq!(r.codex_check_state(sid, earlier), None);
     }
 

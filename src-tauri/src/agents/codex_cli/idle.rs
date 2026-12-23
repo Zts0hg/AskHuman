@@ -149,29 +149,21 @@ impl Profiles {
 /// Preserve explicit evidence from the service for the lifetime of its work report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThreadState {
+    /// The owner is known, but a read is pending or could not establish readiness.
+    Unverified,
+    Ambiguous,
     Idle,
     Working,
     Unloaded,
 }
 
-impl ThreadState {
-    fn from_preflight(result: &Result<String, SubmitOutcome>) -> Option<Self> {
-        match result {
-            Ok(_) => Some(Self::Idle),
-            Err(SubmitOutcome::Working) => Some(Self::Working),
-            Err(SubmitOutcome::Unloaded) => Some(Self::Unloaded),
-            _ => None,
-        }
-    }
-}
-
 /// A card can overlap a text command. Order each read after enumeration
 /// and publish it before waiting for any other thread on the same connection.
-pub(crate) async fn inspect_threads<C>(
+pub(crate) async fn inspect_threads<C: Copy>(
     homes: &[PathBuf],
     sessions: &[String],
     begin: impl Fn(&str) -> C,
-    mut observe: impl FnMut(&str, C, ThreadState),
+    mut observe: impl FnMut(&str, C, ThreadState, Option<&str>),
 ) {
     if sessions.is_empty() {
         return;
@@ -184,13 +176,17 @@ pub(crate) async fn inspect_threads<C>(
         if !seen.insert(sid) {
             continue;
         }
-        let Ok(owner) = profiles.owner(sid) else {
-            continue;
-        };
-        let check = begin(sid);
-        let result = preflight(&mut profiles.0[owner].0, sid).await;
-        if let Some(status) = ThreadState::from_preflight(&result) {
-            observe(sid, check, status);
+        match profiles.owner(sid) {
+            Ok(owner) => {
+                let check = begin(sid);
+                let _ = preflight(&mut profiles.0[owner].0, sid, |status, finished| {
+                    observe(sid, check, status, finished);
+                    Ok(())
+                })
+                .await;
+            }
+            Err(SubmitOutcome::Ambiguous) => observe(sid, begin(sid), ThreadState::Ambiguous, None),
+            _ => {}
         }
     }
 }
@@ -230,14 +226,37 @@ fn turn_identity(turn: &Value) -> Option<(&str, TurnState)> {
     Some((id, state))
 }
 
-async fn preflight(server: &mut Connection, sid: &str) -> Result<String, SubmitOutcome> {
-    require_idle(server, sid).await?;
+async fn preflight(
+    server: &mut Connection,
+    sid: &str,
+    mut observe: impl FnMut(ThreadState, Option<&str>) -> Result<(), SubmitOutcome>,
+) -> Result<String, SubmitOutcome> {
+    if let Err(reason) = require_idle(server, sid).await {
+        observe(
+            match reason {
+                SubmitOutcome::Working => ThreadState::Working,
+                SubmitOutcome::Unloaded => ThreadState::Unloaded,
+                _ => ThreadState::Unverified,
+            },
+            None,
+        )?;
+        return Err(reason);
+    }
+    // An idle TUI already contradicts stale work. Do not let a concurrent command
+    // enqueue against that report while history is pending, missing or malformed.
+    observe(ThreadState::Unverified, None)?;
     let previous = latest_turn(server, sid, "notLoaded")
         .await
         .ok_or(SubmitOutcome::Unavailable)?;
     match turn_identity(&previous) {
-        Some((id, TurnState::Finished)) => Ok(id.to_owned()),
-        Some((_, TurnState::InProgress)) => Err(SubmitOutcome::Working),
+        Some((id, TurnState::Finished)) => {
+            observe(ThreadState::Idle, Some(id))?;
+            Ok(id.to_owned())
+        }
+        Some((_, TurnState::InProgress)) => {
+            observe(ThreadState::Working, None)?;
+            Err(SubmitOutcome::Working)
+        }
         None => Err(SubmitOutcome::Rejected),
     }
 }
@@ -275,18 +294,24 @@ impl Confirmation {
 
 /// Bind the registration to this preflight, then let the caller record its
 /// result and recheck permissions immediately before the only possible write.
-pub(crate) async fn submit_idle<C>(
+pub(crate) async fn submit_idle<C: Copy>(
     homes: &[PathBuf],
     sid: &str,
     body: &str,
     begin: impl FnOnce() -> C,
-    observe: impl FnOnce(C, ThreadState) -> Result<(), SubmitOutcome>,
+    mut observe: impl FnMut(C, ThreadState, Option<&str>) -> Result<(), SubmitOutcome>,
 ) -> Result<Confirmation, SubmitOutcome> {
     if sid.trim().is_empty() || body.trim().is_empty() {
         return Err(SubmitOutcome::Rejected);
     }
     let mut profiles = Profiles::open(homes).await?;
-    let index = profiles.owner(sid)?;
+    let index = match profiles.owner(sid) {
+        Err(SubmitOutcome::Ambiguous) => {
+            observe(begin(), ThreadState::Ambiguous, None)?;
+            return Err(SubmitOutcome::Ambiguous);
+        }
+        owner => owner?,
+    };
     let (mut server, _) = profiles.0.swap_remove(index);
     drop(profiles);
     let input_id = uuid::Uuid::new_v4().to_string();
@@ -295,11 +320,10 @@ pub(crate) async fn submit_idle<C>(
         "input":[{"type":"text","text":body,"text_elements":[]}],
     });
     let check = begin();
-    let result = preflight(&mut server, sid).await;
-    if let Some(status) = ThreadState::from_preflight(&result) {
-        observe(check, status)?;
-    }
-    let previous = result?;
+    let previous = preflight(&mut server, sid, |status, finished| {
+        observe(check, status, finished)
+    })
+    .await?;
     let Ok(response) = server.exchange("turn/start", params).await else {
         return Err(SubmitOutcome::Unknown);
     };
@@ -403,6 +427,6 @@ fn classify_input(turn: &Value, turn_id: &str, input_id: &str) -> Option<SubmitO
 mod tests;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use tests::{
-    active_target_fixture, idle_target_fixture, missing_target_fixture, paused_unload_fixture,
-    preflight_fixture,
+    active_target_fixture, idle_target_fixture, incomplete_idle_fixture, missing_target_fixture,
+    paused_unload_fixture, preflight_fixture,
 };

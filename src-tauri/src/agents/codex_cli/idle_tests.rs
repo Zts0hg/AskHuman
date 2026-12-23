@@ -16,7 +16,7 @@ async fn inspect_threads(homes: &[PathBuf], ids: &[String]) -> HashMap<String, T
         homes,
         ids,
         |_| (),
-        |sid, (), status| {
+        |sid, (), status, _| {
             result.insert(sid.to_owned(), status);
         },
     )
@@ -28,14 +28,14 @@ async fn submit_idle(
     homes: &[PathBuf],
     sid: &str,
     body: &str,
-    still_allowed: impl FnOnce() -> Result<(), SubmitOutcome>,
+    mut still_allowed: impl FnMut() -> Result<(), SubmitOutcome>,
 ) -> Result<Confirmation, SubmitOutcome> {
     super::submit_idle(
         homes,
         sid,
         body,
         || (),
-        |(), state| {
+        |(), state, _| {
             if state == ThreadState::Idle {
                 still_allowed()?;
             }
@@ -153,6 +153,9 @@ fn fixture_with_pause(
                 "thread/turns/list" => {
                     assert_eq!(params["threadId"], SID);
                     assert_eq!(params["sortDirection"], "desc");
+                    if result.is_null() {
+                        return;
+                    }
                     assert_eq!(params["limit"], 1);
                     if input.is_null() {
                         assert_eq!(params["itemsView"], "notLoaded");
@@ -237,6 +240,17 @@ pub(crate) fn missing_target_fixture(explicit: bool) -> (TempDir, JoinHandle<()>
         )]
     };
     let (dir, server) = fixture(steps);
+    (dir, server, SID)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn incomplete_idle_fixture(malformed: bool) -> (TempDir, JoinHandle<()>, &'static str) {
+    let history = if malformed {
+        json!({"data":[{"id":"turn", "status":"invalid"}]})
+    } else {
+        Value::Null
+    };
+    let (dir, server) = fixture(vec![loaded(), metadata(), ("thread/turns/list", history)]);
     (dir, server, SID)
 }
 
@@ -482,6 +496,24 @@ async fn an_enabled_extra_home_can_be_the_only_owner_for_list_and_send() {
 }
 
 #[tokio::test]
+async fn duplicate_ownership_disqualifies_an_earlier_idle_result() {
+    let (one, server) = fixture(vec![loaded()]);
+    let (two, other) = fixture(vec![loaded()]);
+    let homes = [one.path().to_owned(), two.path().to_owned()];
+    let observed = std::cell::Cell::new(ThreadState::Idle);
+    super::inspect_threads(
+        &homes,
+        &[SID.to_owned()],
+        |_| (),
+        |_, (), state, _| observed.set(state),
+    )
+    .await;
+    server.await.unwrap();
+    other.await.unwrap();
+    assert_eq!(observed.get(), ThreadState::Ambiguous);
+}
+
+#[tokio::test]
 async fn duplicate_loaded_ids_or_an_unreadable_service_prevent_a_start() {
     for list in [true, false] {
         for second in [
@@ -490,11 +522,16 @@ async fn duplicate_loaded_ids_or_an_unreadable_service_prevent_a_start() {
             ("thread/loaded/list", json!({"data":[" \t"]})),
             ("thread/loaded/list", json!({"data":[],"nextCursor":" \t"})),
         ] {
+            let duplicate = second == loaded();
             let (daily, primary) = fixture(vec![loaded()]);
             let (extra, secondary) = fixture(vec![second]);
             let homes = [daily.path().to_owned(), extra.path().to_owned()];
             if list {
-                assert!(inspect_threads(&homes, &[SID.to_owned()]).await.is_empty());
+                let observed = inspect_threads(&homes, &[SID.to_owned()]).await;
+                assert_eq!(
+                    observed.get(SID),
+                    duplicate.then_some(&ThreadState::Ambiguous)
+                );
             } else {
                 assert!(matches!(
                     submit_idle(&homes, SID, BODY, || Ok(())).await,
@@ -505,6 +542,44 @@ async fn duplicate_loaded_ids_or_an_unreadable_service_prevent_a_start() {
             secondary.await.unwrap();
         }
     }
+}
+
+#[tokio::test]
+async fn idle_metadata_stops_working_fallback_before_history_arrives() {
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+    let (home, server) = fixture_with_pause(
+        vec![loaded(), metadata(), previous()],
+        Some(("thread/turns/list", barrier.clone())),
+    );
+    let observed = std::cell::Cell::new(None);
+    let homes = [home.path().to_owned()];
+    let ids = [SID.to_owned()];
+    let check = super::inspect_threads(
+        &homes,
+        &ids,
+        |_| (),
+        |_, (), status, _| observed.set(Some(status)),
+    );
+    let during = async {
+        barrier.wait().await;
+        let before_history = observed.get();
+        barrier.wait().await;
+        before_history
+    };
+    let ((), interim) = tokio::join!(check, during);
+    server.await.unwrap();
+    assert_eq!(interim, Some(ThreadState::Unverified));
+    assert_eq!(observed.get(), Some(ThreadState::Idle));
+}
+
+#[tokio::test]
+async fn idle_without_input_permission_cannot_support_stale_work() {
+    let mut denied = metadata();
+    denied.1["thread"]["canAcceptDirectInput"] = json!(false);
+    let (home, server) = fixture(vec![loaded(), denied]);
+    let states = inspect_threads(&[home.path().to_owned()], &[SID.to_owned()]).await;
+    server.await.unwrap();
+    assert_eq!(states.get(SID), Some(&ThreadState::Unverified));
 }
 
 #[tokio::test]

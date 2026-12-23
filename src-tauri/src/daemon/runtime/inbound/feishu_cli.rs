@@ -89,6 +89,9 @@ fn project(mut snapshot: Value, retired: Vec<Value>, available: &HashSet<String>
             }
         {
             row["state"] = "idle".into();
+            if let Some(record) = row.as_object_mut() {
+                record.remove("currentTool");
+            }
         }
     }
     for mut row in retired
@@ -166,10 +169,13 @@ fn record_status(
     sid: &str,
     check: Option<u64>,
     status: ThreadState,
+    finished: Option<&str>,
 ) {
     // A new question suppresses display but cannot erase evidence of unload.
     let Some(check) = check else { return };
-    if state.agents.record_codex_check(sid, check, status)
+    if state
+        .agents
+        .record_codex_check(sid, check, status, finished)
         && status == ThreadState::Idle
         && !waiting(state, sid)
     {
@@ -184,7 +190,9 @@ async fn lookup(state: &ServerState, groups: Candidates) -> Observations {
             &homes,
             &ids,
             |sid| state.agents.begin_codex_check(sid),
-            |sid, check, status| record_status(state, &mut idle, sid, check, status),
+            |sid, check, status, finished| {
+                record_status(state, &mut idle, sid, check, status, finished)
+            },
         )
         .await;
     }
@@ -236,6 +244,8 @@ fn check_transition(observed: Option<ThreadState>, now_working: bool) -> Result<
     match observed {
         Some(ThreadState::Idle) => Ok(()),
         Some(ThreadState::Unloaded) => Err(SubmitOutcome::Unloaded),
+        Some(ThreadState::Ambiguous) => Err(SubmitOutcome::Ambiguous),
+        Some(ThreadState::Unverified) => Err(SubmitOutcome::Unavailable),
         _ if now_working => Err(SubmitOutcome::Working),
         _ => Err(SubmitOutcome::Rejected),
     }
@@ -246,12 +256,20 @@ fn a_local_turn_start_before_submission_uses_the_working_path() {
     assert_eq!(check_transition(None, true), Err(SubmitOutcome::Working));
     assert_eq!(check_transition(Some(ThreadState::Idle), true), Ok(()));
     assert_eq!(check_transition(None, false), Err(SubmitOutcome::Rejected));
+    for state in [ThreadState::Unverified, ThreadState::Ambiguous] {
+        for working in [true, false] {
+            assert!(matches!(
+                check_transition(Some(state), working),
+                Err(SubmitOutcome::Unavailable | SubmitOutcome::Ambiguous)
+            ));
+        }
+    }
 }
 
 pub(super) enum Handled {
     Other,
     Silent,
-    Reply(String),
+    Reply(String, Option<QueuedReceipt>),
     Idle(SubmitOutcome),
 }
 
@@ -292,10 +310,11 @@ async fn dispatch_in(
         Ok(true) => {}
         Ok(false) => return Handled::Silent,
         Err(_) => {
-            return Handled::Reply(match lang {
+            let text = match lang {
                 Lang::Zh => "消息未发送，无法确认飞书消息编号是否已处理。".into(),
                 Lang::En => "Message not sent. Could not verify the Feishu message ID.".into(),
-            })
+            };
+            return Handled::Reply(text, None);
         }
     }
 
@@ -303,23 +322,26 @@ async fn dispatch_in(
         let reason = crate::i18n::tr(lang, "autoChannel.statusDetailNotFound")
             .replace("{id}", &seq.to_string())
             .replace("{p}", "/");
-        return Handled::Reply(match lang {
+        let text = match lang {
             Lang::Zh => format!("消息未发送。{reason}"),
             Lang::En => format!("Message not sent. {reason}"),
-        });
+        };
+        return Handled::Reply(text, None);
     };
     if !cli_target(&record, crate::codex_desktop::queue_send_available) {
         return Handled::Other;
     }
     let Some(sid) = record["sessionId"].as_str().filter(|s| !s.is_empty()) else {
-        return Handled::Reply(receipt(SubmitOutcome::Rejected, lang));
+        return Handled::Reply(receipt(SubmitOutcome::Rejected, lang), None);
     };
 
     let working = || {
         if !still_authorized() {
             return Handled::Silent;
         }
-        Handled::Reply(deliver_explicit_msg(state, "feishu", sid, body, lang).unwrap_or_else(|s| s))
+        let (text, queued) = deliver_explicit_msg(state, "feishu", sid, body, lang)
+            .unwrap_or_else(|message| (message, None));
+        Handled::Reply(text, queued)
     };
     let was_working = record["state"] == "working";
     if !eligible(&record) || waiting(state, sid) {
@@ -334,11 +356,13 @@ async fn dispatch_in(
         Err(reason) => return Handled::Idle(reason),
     };
     let begin = || state.agents.begin_codex_check(sid);
-    let observe = |check: Option<u64>, status| {
+    let mut observed_owner = false;
+    let observe = |check: Option<u64>, status, finished: Option<&str>| {
+        observed_owner = true;
         // The read supersedes work reported before it, including during discovery.
         // New work during the read invalidates its check and keeps the working path.
         if let Some(id) = check {
-            state.agents.record_codex_check(sid, id, status);
+            state.agents.record_codex_check(sid, id, status, finished);
         }
         if status != ThreadState::Idle {
             return Ok(());
@@ -376,6 +400,7 @@ async fn dispatch_in(
     // An independent working CLI may never have appeared on a shared service.
     // A missing service cannot revive an already disproved working registration.
     let unobserved = was_working
+        && !observed_owner
         && matches!(
             result,
             SubmitOutcome::Unavailable | SubmitOutcome::NotListed
@@ -451,6 +476,8 @@ async fn send_receipt(config: &AppConfig, stage: IdleReceipt, lang: Lang) {
 pub(super) fn work_refusal(state: ThreadState, lang: Lang) -> String {
     let reason = match state {
         ThreadState::Unloaded => SubmitOutcome::Unloaded,
+        ThreadState::Unverified => SubmitOutcome::Unavailable,
+        ThreadState::Ambiguous => SubmitOutcome::Ambiguous,
         _ => SubmitOutcome::Rejected,
     };
     receipt(reason, lang)
@@ -509,7 +536,7 @@ mod tests {
         status: ThreadState,
     ) -> Observations {
         let mut idle = Observations::new();
-        record_status(state, &mut idle, sid, check, status);
+        record_status(state, &mut idle, sid, check, status, None);
         idle
     }
 
@@ -571,8 +598,152 @@ mod tests {
             dir.path(),
         )
         .await;
-        assert!(matches!(current, Handled::Reply(_)));
+        assert!(matches!(current, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[test]
+    fn confirmed_idle_does_not_report_an_old_tool_as_running() {
+        let snapshot = json!([{
+            "kind": "codex", "state": "working", "sessionId": "stale",
+            "seq": 1, "currentTool": {"name":"Read", "at": 1}
+        }]);
+        let view = project(
+            snapshot.clone(),
+            vec![],
+            &HashSet::from(["stale".to_owned()]),
+        );
+        assert_eq!(view[0]["state"], "idle");
+        assert!(view[0]["currentTool"].is_null());
+        assert_eq!(snapshot[0]["currentTool"]["name"], "Read");
+    }
+
+    async fn check_incomplete_history(status_first: bool, malformed: bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::incomplete_idle_fixture(malformed);
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let homes = vec![home.path().to_owned()];
+        if status_first {
+            let ids = [sid.to_owned()];
+            let mut rows = Observations::new();
+            codex_cli::inspect_threads(
+                &homes,
+                &ids,
+                |id| state.agents.begin_codex_check(id),
+                |id, check, status, finished| {
+                    record_status(&state, &mut rows, id, check, status, finished)
+                },
+            )
+            .await;
+            assert!(rows.is_empty());
+        } else {
+            let result = dispatch_in(
+                &state,
+                &config,
+                &event("incomplete"),
+                1,
+                "hello",
+                Lang::En,
+                (dir.path(), |_: &str| Ok(homes.clone())),
+            )
+            .await;
+            assert_eq!(state.interject.pending_count(sid), 0);
+            assert!(matches!(
+                result,
+                Handled::Idle(SubmitOutcome::Unavailable | SubmitOutcome::Rejected)
+            ));
+        }
+        server.await.unwrap();
+        let send = |id| {
+            let (state, config, claims) = (&state, &config, dir.path());
+            async move { dispatch(state, config, &event(id), 1, "hello", Lang::En, claims).await }
+        };
+        let later = send("offline").await;
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(matches!(later, Handled::Idle(SubmitOutcome::Unavailable)));
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        assert!(matches!(send("new-work").await, Handled::Reply(..)));
+        assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
+    async fn loss_of_history_after_idle_metadata_cannot_queue_against_stale_work() {
+        check_incomplete_history(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn malformed_history_after_idle_metadata_blocks_later_fallback() {
+        check_incomplete_history(false, true).await;
+    }
+
+    #[tokio::test]
+    async fn incomplete_history_during_status_blocks_stale_work_without_showing_idle() {
+        check_incomplete_history(true, false).await;
+        check_incomplete_history(true, true).await;
+    }
+
+    #[tokio::test]
+    async fn ending_during_an_idle_check_preserves_the_loaded_target() {
+        for end in [LifecycleEvent::TurnEnd, LifecycleEvent::SessionEnd] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let config = configured(&state);
+            let (home, server, sid, body) = codex_cli::idle_target_fixture();
+            state
+                .agents
+                .upsert_working(AgentKind::Codex, sid, None, None);
+            let first = std::cell::Cell::new(true);
+            let profiles = |_: &str| {
+                if !first.replace(false) {
+                    state
+                        .agents
+                        .apply_event(AgentKind::Codex, end, sid, None, None, now_secs());
+                }
+                Ok(vec![home.path().to_owned()])
+            };
+            let result = dispatch_in(
+                &state,
+                &config,
+                &event("ending"),
+                1,
+                body,
+                Lang::En,
+                (dir.path(), profiles),
+            )
+            .await;
+            assert!(matches!(result, Handled::Silent));
+            server.await.unwrap();
+            assert_eq!(state.interject.pending_count(sid), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn ending_during_status_preserves_the_available_number() {
+        for end in [LifecycleEvent::SessionEnd, LifecycleEvent::TurnEnd] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let sid = "closing";
+            state
+                .agents
+                .upsert_working(AgentKind::Codex, sid, None, None);
+            let view = status_with(&state, |_| async {
+                let check = state.agents.begin_codex_check(sid);
+                state
+                    .agents
+                    .apply_event(AgentKind::Codex, end, sid, None, None, now_secs());
+                observed(&state, sid, check, ThreadState::Idle)
+            })
+            .await;
+            assert_eq!(view[0]["seq"], 1);
+            assert_eq!(view[0]["state"], "idle");
+            assert_eq!(target(&state, 1).unwrap()["sessionId"], sid);
+        }
     }
 
     #[tokio::test]
@@ -663,7 +834,7 @@ mod tests {
             dir.path(),
         )
         .await;
-        assert!(matches!(fresh, Handled::Reply(_)));
+        assert!(matches!(fresh, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 1);
     }
 
@@ -984,7 +1155,7 @@ mod tests {
             dir.path(),
         )
         .await;
-        assert!(matches!(fresh, Handled::Reply(_)));
+        assert!(matches!(fresh, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 1);
     }
 
@@ -1013,7 +1184,7 @@ mod tests {
                 let check = state.agents.begin_codex_check(sid).unwrap();
                 assert!(state
                     .agents
-                    .record_codex_check(sid, check, ThreadState::Unloaded));
+                    .record_codex_check(sid, check, ThreadState::Unloaded, None));
             }
             Ok(vec![home.path().to_owned()])
         };
@@ -1044,10 +1215,13 @@ mod tests {
         let check = state.agents.begin_codex_check(sid).unwrap();
         assert!(state
             .agents
-            .record_codex_check(sid, check, ThreadState::Unloaded));
+            .record_codex_check(sid, check, ThreadState::Unloaded, None));
         let result = deliver_explicit_msg(&state, "feishu", sid, "hello", Lang::En);
         assert_eq!(state.interject.pending_count(sid), 0);
-        assert_eq!(result, Err(receipt(SubmitOutcome::Unloaded, Lang::En)));
+        assert_eq!(
+            result.err(),
+            Some(receipt(SubmitOutcome::Unloaded, Lang::En))
+        );
     }
 
     #[tokio::test]
@@ -1084,7 +1258,7 @@ mod tests {
         )
         .await;
         server.await.unwrap();
-        assert!(matches!(result, Handled::Reply(_)));
+        assert!(matches!(result, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 1);
     }
 
@@ -1107,7 +1281,7 @@ mod tests {
             let newer = state.agents.begin_codex_check(sid).unwrap();
             assert!(state
                 .agents
-                .record_codex_check(sid, newer, ThreadState::Working));
+                .record_codex_check(sid, newer, ThreadState::Working, None));
             idle
         })
         .await;
@@ -1143,7 +1317,7 @@ mod tests {
             dir.path(),
         )
         .await;
-        assert!(matches!(result, Handled::Reply(_)));
+        assert!(matches!(result, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 1);
     }
 
@@ -1214,7 +1388,7 @@ mod tests {
             dir.path(),
         )
         .await;
-        assert!(matches!(result, Handled::Reply(_)));
+        assert!(matches!(result, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 1);
     }
 
@@ -1294,7 +1468,7 @@ mod tests {
         )
         .await;
         server.await.unwrap();
-        assert!(matches!(result, Handled::Reply(_)));
+        assert!(matches!(result, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 1);
     }
 
@@ -1333,7 +1507,7 @@ mod tests {
         let config = configured(&state);
         let ev = event("early");
         let request = || dispatch(&state, &config, &ev, 1, "hello", Lang::En, dir.path());
-        assert!(matches!(request().await, Handled::Reply(_)));
+        assert!(matches!(request().await, Handled::Reply(..)));
         state
             .agents
             .upsert_working(AgentKind::Codex, "new", None, None);
@@ -1574,10 +1748,10 @@ mod tests {
         };
         assert!(claim(&claims, "example", "sender", "idle-id").unwrap());
         assert!(matches!(send("idle-id").await, Handled::Silent));
-        assert!(matches!(send("").await, Handled::Reply(_)));
+        assert!(matches!(send("").await, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 0);
         for (id, count) in [("first", "1"), ("second", "2")] {
-            let Handled::Reply(receipt) = send(id).await else {
+            let Handled::Reply(receipt, Some(_queued)) = send(id).await else {
                 panic!("missing queued receipt")
             };
             assert_eq!(
@@ -1604,7 +1778,7 @@ mod tests {
             .feishu
             .app_secret
             .clear();
-        spawn_read_receipts(&state, sid, receipt_channels);
+        spawn_read_receipts(&state, sid, receipt_channels, Vec::new());
         assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
 
         state.config.lock().unwrap().channels.feishu.enabled = false;
@@ -1615,7 +1789,7 @@ mod tests {
         let PollOutcome::Hold(rx) = state.interject.poll(sid) else {
             panic!("no hook waiting")
         };
-        let Handled::Reply(receipt) = send("immediate").await else {
+        let Handled::Reply(receipt, None) = send("immediate").await else {
             panic!("missing immediate receipt")
         };
         assert_eq!(

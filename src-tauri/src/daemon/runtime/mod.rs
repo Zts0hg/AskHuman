@@ -468,6 +468,8 @@ struct ServerState {
     failure_confirmations: failure_confirmation::Cards,
     /// Agent 插话队列（spec agent-interject）：内存常驻，变更时落盘 `interject.json`。
     interject: crate::agents::interject::InterjectStore,
+    /// In-flight queue acknowledgements, in append order for each CLI session.
+    feishu_queued: Mutex<HashMap<String, PendingReceipts>>,
     #[cfg(test)]
     interject_receipt_trace: Mutex<Vec<(String, Vec<String>)>>,
     /// Away mode and per-session mute (`docs/specs/special-replies.md`): the daemon is the only
@@ -612,6 +614,7 @@ fn test_state_with_native(
         interject: crate::agents::interject::InterjectStore::load_from(
             &directory.join("interject.json"),
         ),
+        feishu_queued: Mutex::default(),
         interject_receipt_trace: Mutex::new(Vec::new()),
         away: crate::daemon::away::AwayEngine::in_memory(),
         side_bindings: Default::default(),
@@ -1381,6 +1384,7 @@ async fn serve(
         antigravity_trees: Default::default(),
         failure_confirmations,
         interject: crate::agents::interject::InterjectStore::load(),
+        feishu_queued: Mutex::default(),
         #[cfg(test)]
         interject_receipt_trace: Mutex::new(Vec::new()),
         away: crate::daemon::away::AwayEngine::load(),
@@ -2035,8 +2039,11 @@ impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections
 
     fn remove_delivered(&self, ids: &[String]) {
         if let Some(state) = self.state.upgrade() {
-            if let Some(receipts) = state.interject.remove_delivered(&self.session_id, ids) {
-                interjections_consumed(&state, &self.session_id, receipts);
+            let (receipts, pending) = take_with_receipts(&state, &self.session_id, || {
+                state.interject.remove_delivered(&self.session_id, ids)
+            });
+            if let Some(receipts) = receipts {
+                interjections_consumed(&state, &self.session_id, receipts, pending);
             }
         }
     }
@@ -2044,10 +2051,15 @@ impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections
 
 /// What follows once queued messages have reached the Agent: persist the queue, refresh the agent
 /// list, and tell the channels they were read.
-fn interjections_consumed(state: &Arc<ServerState>, session_id: &str, receipts: Vec<String>) {
+fn interjections_consumed(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    receipts: Vec<String>,
+    pending: PendingReceipts,
+) {
     state.interject.persist();
     broadcast_agents_state(state);
-    spawn_read_receipts(state, session_id, receipts);
+    spawn_read_receipts(state, session_id, receipts, pending);
 }
 
 /// Answers one interjection poll with its first frame: nothing, a message the human queued, or a
@@ -2058,21 +2070,35 @@ async fn answer_interject_poll(
     w: &mut Writer,
     session_id: &str,
 ) -> Option<Control> {
+    let batch = take_with_receipts(state, session_id, || state.interject.poll(session_id));
+    answer_interject_batch(state, w, session_id, batch).await
+}
+
+async fn no_interjection(w: &mut Writer) {
+    let _ = ipc::write_msg(
+        w,
+        &ServerMsg::InterjectDecision {
+            control: None,
+            action: crate::ipc::InterjectAction::None,
+            text: String::new(),
+            attachments: Vec::new(),
+            interjections: Vec::new(),
+        },
+    )
+    .await;
+}
+
+async fn answer_interject_batch(
+    state: &Arc<ServerState>,
+    w: &mut Writer,
+    session_id: &str,
+    (outcome, pending): (crate::agents::interject::PollOutcome, PendingReceipts),
+) -> Option<Control> {
     use crate::agents::interject::PollOutcome;
     use crate::ipc::InterjectAction;
-    match state.interject.poll(session_id) {
+    match outcome {
         PollOutcome::None => {
-            let _ = ipc::write_msg(
-                w,
-                &ServerMsg::InterjectDecision {
-                    control: None,
-                    action: InterjectAction::None,
-                    text: String::new(),
-                    attachments: Vec::new(),
-                    interjections: Vec::new(),
-                },
-            )
-            .await;
+            no_interjection(w).await;
             None
         }
         PollOutcome::Message {
@@ -2099,7 +2125,7 @@ async fn answer_interject_poll(
                 broadcast_agents_state(state);
                 return Some(Control::Closed);
             }
-            interjections_consumed(state, session_id, receipt_channels);
+            interjections_consumed(state, session_id, receipt_channels, pending);
             None
         }
         PollOutcome::Hold(rx) => {
@@ -2636,7 +2662,15 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                     // Antigravity's `PreInvocation` can start a turn, and a hook held for an open
                     // composer must not lose that: it is answered after the event is applied.
                     let answer_after = interject_poll && kind == AgentKind::Antigravity;
-                    if interject_poll && !answer_after {
+                    // An identified Codex tool can arrive after a different turn has started.
+                    let check_turn = cfg!(target_os = "macos")
+                        && interject_poll
+                        && kind == AgentKind::Codex
+                        && ev == LifecycleEvent::Activity
+                        && observation
+                            .as_ref()
+                            .is_some_and(|report| report.turn_id.is_some());
+                    if interject_poll && !answer_after && !check_turn {
                         if let Some(control) = answer_interject_poll(state, w, &session_id).await {
                             return control;
                         }
@@ -2723,12 +2757,36 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                             ts,
                             observation.as_deref(),
                         );
-                        if !applied.accepted {
+                        // Admission and dequeue can race another turn start. Recheck the
+                        // identity while taking the batch, then unlock before writing to IPC.
+                        #[cfg(target_os = "macos")]
+                        let batch = observation
+                            .as_deref()
+                            .filter(|_| check_turn && applied.accepted)
+                            .and_then(|report| report.turn_id.as_deref())
+                            .and_then(|turn| {
+                                state.agents.with_codex_turn(&session_id, turn, || {
+                                    take_with_receipts(state, &session_id, || {
+                                        state.interject.poll(&session_id)
+                                    })
+                                })
+                            });
+                        #[cfg(not(target_os = "macos"))]
+                        let batch = None;
+                        if !applied.accepted || (check_turn && batch.is_none()) {
+                            if check_turn {
+                                no_interjection(w).await;
+                            }
                             if applied.changed {
                                 state.agents.persist();
                             }
                             break 'apply;
                         }
+                        let poll_control = if let Some(batch) = batch {
+                            answer_interject_batch(state, w, &session_id, batch).await
+                        } else {
+                            None
+                        };
                         let mut changed = applied.changed;
                         if ev == LifecycleEvent::TurnStart {
                             state.agent_controls.cancel_unsubmitted(kind, &session_id);
@@ -2827,6 +2885,10 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                             )
                             .await;
                         }
+                        // A held poll still needs the accepted event's normal bookkeeping.
+                        if let Some(control) = poll_control {
+                            return control;
+                        }
                     }
                     if answer_after {
                         if let Some(control) = answer_interject_poll(state, w, &session_id).await {
@@ -2837,17 +2899,7 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                         antigravity_tree::follow_up(state, &session_id, folded).await;
                     }
                 } else if interject_poll {
-                    let _ = ipc::write_msg(
-                        w,
-                        &ServerMsg::InterjectDecision {
-                            control: None,
-                            action: crate::ipc::InterjectAction::None,
-                            text: String::new(),
-                            attachments: Vec::new(),
-                            interjections: Vec::new(),
-                        },
-                    )
-                    .await;
+                    no_interjection(w).await;
                 }
             }
             ClientMsg::McpInstanceRegister {
@@ -7000,6 +7052,78 @@ mod tests {
             expire();
             assert!(idle_exit_due(&state, timeout));
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn late_codex_tool_poll_cannot_read_the_next_turns_interjection() {
+        use crate::agents::{result::observation, LifecycleEvent};
+        use crate::ipc::{read_msg, InterjectAction, ServerMsg};
+        use serde_json::json;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::test_state(dir.path());
+        let sid = "test/late-tool";
+        for (event, turn) in [
+            (LifecycleEvent::TurnStart, "old"),
+            (LifecycleEvent::TurnEnd, "old"),
+            (LifecycleEvent::TurnStart, "current"),
+        ] {
+            let report = observation(AgentKind::Codex, event, Some(&json!({"turn_id": turn})));
+            assert!(
+                state
+                    .agents
+                    .apply_observed(AgentKind::Codex, event, sid, None, None, 0, Some(&report))
+                    .accepted
+            );
+        }
+        state
+            .interject
+            .append(sid, "new turn only", Vec::new(), Some("feishu"));
+        for (turn, tool, expected) in [
+            ("old", "Late", InterjectAction::None),
+            ("current", "Read", InterjectAction::Message),
+            ("current", "Grep", InterjectAction::Hold),
+        ] {
+            if expected == InterjectAction::Hold {
+                state.interject.composer_opened(sid);
+            }
+            let request = json!({
+                "type": "agentEvent", "agent": "codex", "session_id": sid,
+                "event": "activity", "interject_poll": true,
+                "tool": {"phase": "pre", "name": tool},
+                "observation": {"turnId": turn, "toolStarted": true}
+            });
+            let mut reader: super::Reader = Box::new(std::io::Cursor::new(format!("{request}\n")));
+            let (response, server) = tokio::io::duplex(4096);
+            let mut writer: super::Writer = Box::new(server);
+            let control = super::control_loop(&mut reader, &mut writer, &state).await;
+            assert_eq!(
+                matches!(control, super::Control::InterjectHold { .. }),
+                expected == InterjectAction::Hold
+            );
+            drop(writer);
+            let mut response = tokio::io::BufReader::new(response);
+            let Some(ServerMsg::InterjectDecision { action, text, .. }) =
+                read_msg(&mut response).await.unwrap()
+            else {
+                panic!("missing interjection decision")
+            };
+            assert_eq!(action, expected);
+            let delivered = expected == InterjectAction::Message;
+            assert_eq!(text, if delivered { "new turn only" } else { "" });
+            let current = turn == "current";
+            assert_eq!(state.interject.pending_count(sid), usize::from(!current));
+            assert_eq!(
+                state.interject_receipt_trace.lock().unwrap().len(),
+                usize::from(current)
+            );
+            assert_eq!(
+                state.agents.snapshot()[0]["currentTool"]["name"].as_str(),
+                current.then_some(tool)
+            );
+        }
+        state.interject.composer_closed(sid);
     }
 
     #[cfg(target_os = "macos")]
