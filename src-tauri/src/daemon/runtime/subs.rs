@@ -1,6 +1,8 @@
 //! GUI, tray, and Agent subscriptions plus Interject composer and hold connections.
 
 use super::*;
+use crate::agents::interject::{InterjectDelivery, WaitOutcome};
+use tokio::sync::oneshot;
 
 /// What the tray lists for a request held on another Mac: the preview that Mac made of it, else the title of its
 /// session, cut as short as the preview of a request on this Mac, so one submenu does not mix two widths. A Mac that
@@ -477,62 +479,277 @@ pub(super) async fn handle_interject_composer(
     state.active.fetch_add(1, Ordering::SeqCst);
 }
 
-/// 插话 Hold：hook 连接已收到首帧 `hold`，在此等待 composer 提交/取消后回二帧
-/// `message`/`release`（spec agent-interject D3/D4）。hook 断开（自身超时/被杀）则放弃；
-/// 若消息已交付到本连接但写回失败，重新入队（不丢消息）。
-///
-/// **非保活**（同 `handle_tray_sub` 抵消法）：等待可长达数小时，不能借此续命 daemon。
+fn restore_held_interjection(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    delivery: InterjectDelivery,
+    channels: Vec<String>,
+) {
+    state
+        .interject
+        .requeue_front(session_id, delivery, channels);
+    state.interject.persist();
+    broadcast_agents_state(state);
+}
+
+/// Stop new sends before checking whether a sender already transferred a batch.
+/// A Feishu notification owns no entries. Dropping it leaves the original queue intact.
+pub(super) fn close_interject_hold(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    mut rx: oneshot::Receiver<WaitOutcome>,
+) {
+    rx.close();
+    if let Ok(WaitOutcome::Message(delivery)) = rx.try_recv() {
+        restore_held_interjection(state, session_id, delivery, Vec::new());
+    }
+}
+
+/// The first frame was Hold. Waiting for the second decision does not keep the daemon alive.
 pub(super) async fn handle_interject_hold(
     mut reader: Reader,
     mut w: Writer,
     state: &Arc<ServerState>,
     session_id: String,
-    rx: tokio::sync::oneshot::Receiver<crate::agents::interject::WaitOutcome>,
+    mut rx: oneshot::Receiver<WaitOutcome>,
 ) {
-    use crate::agents::interject::WaitOutcome;
-    use crate::ipc::InterjectAction;
-
     state.active.fetch_sub(1, Ordering::SeqCst);
     tokio::select! {
-        outcome = rx => {
-            let (action, delivery) = match outcome {
-                Ok(WaitOutcome::Message(delivery)) => (InterjectAction::Message, Some(delivery)),
-                Ok(WaitOutcome::Skip) => (InterjectAction::Skip, None),
-                // Release / 发送端消失（会话清理）→ 放行。
-                _ => (InterjectAction::Release, None),
-            };
-            let text = delivery.as_ref().map(|value| value.text.clone()).unwrap_or_default();
-            let attachments = delivery
-                .as_ref()
-                .map(|value| value.attachments.clone())
-                .unwrap_or_default();
-            let interjections = delivery
-                .as_ref()
-                .map(|value| value.interjections())
-                .unwrap_or_default();
-            let delivered = ipc::write_msg(
-                &mut w,
-                &ServerMsg::InterjectDecision { control: None, action, text, attachments, interjections },
-            )
-            .await
-            .is_ok();
-            if !delivered {
-                if let Some(delivery) = delivery {
-                // 极端竞态：交付瞬间 hook 恰好断开 → 消息回队，等下一次工具调用送达。
-                    state.interject.requeue_front(&session_id, delivery, Vec::new());
-                    state.interject.persist();
-                    broadcast_agents_state(state);
-                }
-            } else if delivery.is_some_and(|delivery| delivery.has_note_reply()) {
-                state.interject.persist();
-            }
+        // A hook that closed its write half may still be reading the decision.
+        biased;
+        outcome = &mut rx => {
+            answer_interject_hold(state, &session_id, &mut w, outcome.unwrap_or(WaitOutcome::Release)).await;
         }
-        _ = wait_cli_eof(&mut reader) => {
-            // hook 侧放弃（超时 fail-open / 进程被杀）：丢弃接收端即可——
-            // 交付时发送端 send 失败会自动跳过本等待者（消息不丢）。
-        }
+        _ = wait_cli_eof(&mut reader) => close_interject_hold(state, &session_id, rx),
     }
     state.active.fetch_add(1, Ordering::SeqCst);
+}
+
+async fn answer_interject_hold(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    w: &mut Writer,
+    outcome: WaitOutcome,
+) {
+    use crate::ipc::InterjectAction;
+
+    let (action, delivery, written): (_, _, Option<oneshot::Sender<()>>) = match outcome {
+        WaitOutcome::Message(delivery) => (InterjectAction::Message, Some(delivery), None),
+        WaitOutcome::Skip => (InterjectAction::Skip, None, None),
+        WaitOutcome::Release => (InterjectAction::Release, None, None),
+        #[cfg(target_os = "macos")]
+        WaitOutcome::Feishu { id, turn, written } => {
+            let (delivery, _) = super::take_with_receipts(state, session_id, || {
+                state.interject.take_held_feishu(session_id, &id, turn)
+            });
+            match delivery {
+                Some(batch) => (InterjectAction::Message, Some(batch), Some(written)),
+                None => (InterjectAction::Release, None, None),
+            }
+        }
+    };
+    let frame = ServerMsg::InterjectDecision {
+        control: None,
+        action,
+        text: delivery
+            .as_ref()
+            .map(|d| d.text.clone())
+            .unwrap_or_default(),
+        attachments: delivery
+            .as_ref()
+            .map(|d| d.attachments.clone())
+            .unwrap_or_default(),
+        interjections: delivery
+            .as_ref()
+            .map(InterjectDelivery::interjections)
+            .unwrap_or_default(),
+    };
+    let result = ipc::write_msg(w, &frame).await;
+    let Some(delivery) = delivery else { return };
+    if result.is_err() {
+        let channels = if written.is_some() {
+            vec!["feishu".into()]
+        } else {
+            Vec::new()
+        };
+        restore_held_interjection(state, session_id, delivery, channels);
+    } else if let Some(written) = written {
+        // The sender reports immediate delivery. Only queued messages get a read receipt.
+        state.interject.persist();
+        broadcast_agents_state(state);
+        drop(delivery);
+        let _ = written.send(());
+    } else if delivery.has_note_reply() {
+        state.interject.persist();
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+    use crate::agents::interject::{InterjectStore, PollOutcome};
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    use tokio::io::duplex;
+
+    #[tokio::test]
+    async fn failed_hold_frame_closes_the_waiter_and_restores_an_in_flight_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.interject.composer_opened("s");
+        let (hook, daemon) = duplex(1);
+        let mut writer: Writer = Box::new(daemon);
+        let mut answer = Box::pin(answer_interject_poll(&state, &mut writer, "s"));
+        assert!(answer
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        // The waiter already owns the first message while its Hold frame is still blocked.
+        state.interject.submit("s", "first", vec![]);
+        assert_eq!(state.interject.pending_count("s"), 0);
+        state.interject.append("s", "next", vec![], None);
+        drop(hook);
+        assert!(matches!(answer.await, Some(Control::Closed)));
+        assert_eq!(state.interject.full_text("s"), "first\n\nnext");
+        let disk = InterjectStore::load_from(&dir.path().join("interject.json"));
+        assert_eq!(disk.snapshot("s"), state.interject.snapshot("s"));
+    }
+
+    #[tokio::test]
+    async fn eof_restores_a_message_sent_while_reading_the_disconnect() {
+        // Make the send win just before the EOF branch closes its receiver.
+        struct SubmitOnEof(Arc<ServerState>);
+        impl tokio::io::AsyncRead for SubmitOnEof {
+            fn poll_read(
+                self: std::pin::Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.0.interject.submit("s", "original", vec![]);
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.interject.composer_opened("s");
+        let PollOutcome::Hold(rx) = state.interject.poll("s") else {
+            panic!("expected a held hook")
+        };
+        let reader = Box::new(BufReader::new(SubmitOnEof(state.clone())));
+        handle_interject_hold(reader, Box::new(tokio::io::sink()), &state, "s".into(), rx).await;
+        assert_eq!(state.interject.full_text("s"), "original");
+        assert_eq!(state.active.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn ended_turn_releases_the_hook_without_consuming_its_feishu_notification() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.interject.composer_opened("s");
+        let turn = Arc::new(());
+        let PollOutcome::Hold(rx) = state.interject.poll_for_turn("s", Arc::downgrade(&turn))
+        else {
+            panic!("expected a held hook")
+        };
+        let (_, written) = state.interject.append_feishu("s", "queued", "scope");
+        let original = state.interject.snapshot("s");
+        drop(turn);
+        let (hook, daemon) = duplex(4096);
+        let (reader, writer) = tokio::io::split(daemon);
+        handle_interject_hold(
+            Box::new(BufReader::new(reader)),
+            Box::new(writer),
+            &state,
+            "s".into(),
+            rx,
+        )
+        .await;
+        assert!(matches!(
+            ipc::read_msg(&mut BufReader::new(hook)).await.unwrap(),
+            Some(ServerMsg::InterjectDecision {
+                action: ipc::InterjectAction::Release,
+                ..
+            })
+        ));
+        assert!(written.unwrap().await.is_err());
+        assert_eq!(state.interject.snapshot("s"), original);
+        assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn held_feishu_acknowledges_only_a_complete_second_frame() {
+        use crate::ipc::InterjectAction;
+        use tokio::io::AsyncWriteExt;
+        use tokio::sync::oneshot::error::TryRecvError;
+
+        for disconnect in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            state.interject.composer_opened("s");
+            let turn = Arc::new(());
+            let PollOutcome::Hold(rx) = state.interject.poll_for_turn("s", Arc::downgrade(&turn))
+            else {
+                panic!("expected a held hook")
+            };
+            let (_, written) = state.interject.append_feishu("s", "first", "scope");
+            let mut written = written.expect("the held hook must confirm its write");
+            let mut expected = state.interject.snapshot("s");
+            state.interject.persist();
+            let (mut hook, daemon) = duplex(1);
+            // A hook can finish sending its request and still read both decisions.
+            hook.shutdown().await.unwrap();
+            let (reader, writer) = tokio::io::split(daemon);
+            let mut serving = Box::pin(handle_interject_hold(
+                Box::new(BufReader::new(reader)),
+                Box::new(writer),
+                &state,
+                "s".into(),
+                rx,
+            ));
+            assert!(serving
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending());
+            assert_eq!(state.interject.pending_count("s"), 0);
+            assert_eq!(written.try_recv(), Err(TryRecvError::Empty));
+            if disconnect {
+                state.interject.append("s", "next", vec![], Some("slack"));
+                expected.extend(state.interject.snapshot("s"));
+                drop(hook);
+                serving.await;
+                assert_eq!(written.try_recv(), Err(TryRecvError::Closed));
+                assert_eq!(state.interject.full_text("s"), "first\n\nnext");
+            } else {
+                let mut hook = BufReader::new(hook);
+                let (_, frame) = tokio::join!(serving, ipc::read_msg(&mut hook));
+                assert!(matches!(
+                    frame.unwrap(),
+                    Some(ServerMsg::InterjectDecision {
+                        action: InterjectAction::Message, text, interjections, ..
+                    }) if text == "first" && interjections == [expected[0].1.clone()]
+                ));
+                assert_eq!(written.try_recv(), Ok(()));
+                expected.clear();
+            }
+            let disk = InterjectStore::load_from(&dir.path().join("interject.json"));
+            assert_eq!(disk.snapshot("s"), expected);
+            assert_eq!(state.interject.snapshot("s"), expected);
+            if disconnect {
+                let PollOutcome::Message {
+                    receipt_channels, ..
+                } = disk.poll("s")
+                else {
+                    panic!("the next hook must receive both messages")
+                };
+                assert_eq!(receipt_channels, ["feishu", "slack"]);
+            }
+            assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+            assert_eq!(state.active.load(Ordering::SeqCst), 1);
+        }
+    }
 }
 
 #[cfg(test)]

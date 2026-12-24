@@ -335,18 +335,27 @@ async fn dispatch_in(
         return Handled::Reply(receipt(SubmitOutcome::Rejected, lang), None);
     };
 
-    let working = || {
+    let working = || async {
         if !still_authorized() {
             return Handled::Silent;
         }
-        let (text, queued) = deliver_explicit_msg(state, "feishu", sid, body, lang)
+        let (text, mut queued) = deliver_explicit_msg(state, "feishu", sid, body, lang, config)
             .unwrap_or_else(|message| (message, None));
+        // Waking a waiting tool does not prove its client accepted the message.
+        if let Some(written) = queued.as_mut().and_then(|q| q.written.take()) {
+            if written.await.is_ok() {
+                return Handled::Reply(
+                    crate::i18n::tr(lang, "autoChannel.msgDeliveredNow").to_owned(),
+                    None,
+                );
+            }
+        }
         Handled::Reply(text, queued)
     };
     let was_working = record["state"] == "working";
     if !eligible(&record) || waiting(state, sid) {
         return if was_working {
-            working()
+            working().await
         } else {
             Handled::Idle(SubmitOutcome::Rejected)
         };
@@ -357,16 +366,7 @@ async fn dispatch_in(
     };
     let begin = || state.agents.begin_codex_check(sid);
     let mut observed_owner = false;
-    let observe = |check: Option<u64>, status, finished: Option<&str>| {
-        observed_owner = true;
-        // The read supersedes work reported before it, including during discovery.
-        // New work during the read invalidates its check and keeps the working path.
-        if let Some(id) = check {
-            state.agents.record_codex_check(sid, id, status, finished);
-        }
-        if status != ThreadState::Idle {
-            return Ok(());
-        }
+    let validate = |check: Option<u64>| {
         let current_homes = profiles(sid);
         let current = target(state, seq).ok_or(SubmitOutcome::Rejected)?;
         if current["sessionId"] != sid
@@ -381,7 +381,67 @@ async fn dispatch_in(
         let observed = check.and_then(|id| state.agents.codex_check_state(sid, id));
         check_transition(observed, current["state"] == "working")
     };
-    let result = match codex_cli::submit_idle(&homes, sid, body, begin, observe).await {
+    let observe = |check: Option<u64>, status, finished: Option<&str>| {
+        observed_owner = true;
+        // The read supersedes work reported before it, including during discovery.
+        // New work during the read invalidates its check and keeps the working path.
+        if let Some(id) = check {
+            state.agents.record_codex_check(sid, id, status, finished);
+        }
+        Ok(())
+    };
+
+    // A prior turn can finish after its last tool and leave unread input. Only
+    // claim it once the server has proved that direct submission is eligible.
+    let mut older = None;
+    let mut blocked = false;
+    let prepare = |check, text: &str| {
+        let batch = state
+            .interject
+            .take_idle_feishu(sid, &feishu_queue_owner(config))
+            .map_err(|()| {
+                blocked = true;
+                SubmitOutcome::Rejected
+            })?;
+        older = batch;
+        // Even an empty queue can wait behind another session's checkpoint.
+        validate(check)?;
+        Ok(match &older {
+            Some(batch) => crate::agents::interject::InterjectStore::merge_text(batch, text),
+            None => text.to_owned(),
+        })
+    };
+    let submission = codex_cli::submit_idle(&homes, sid, body, begin, observe, prepare).await;
+    if blocked {
+        let text = match lang {
+            Lang::Zh => "消息未发送。原会话还有无法合并或正在交付的消息。",
+            Lang::En => {
+                "Message not sent. An earlier input is still being delivered or cannot be combined."
+            }
+        };
+        return Handled::Reply(text.to_owned(), None);
+    }
+    let mut read = None;
+    if let Some(batch) = older {
+        match &submission {
+            Ok(_) => {
+                // Acknowledged input is no longer available to a poll. Only
+                // confirmed consumption earns the previous queued read receipt.
+                let (_, receipts) = take_with_receipts(state, sid, || ());
+                let targets = batch.read_receipts(vec!["feishu".into()]);
+                read = Some((state.clone(), sid.to_owned(), targets, receipts));
+            }
+            Err(SubmitOutcome::Unknown) => {}
+            Err(_) => {
+                state
+                    .interject
+                    .requeue_front(sid, batch, vec!["feishu".into()]);
+                state.interject.persist();
+            }
+        }
+        broadcast_agents_state(state);
+    }
+    let result = match submission {
         Ok(pending) => {
             // Keep submission ordered, but leave the listener free for other commands.
             // Finish the provisional send before delivering the verified result.
@@ -395,6 +455,11 @@ async fn dispatch_in(
                 let notice = send_receipt(&config, IdleReceipt::Submitted, lang);
                 let (_, outcome) = tokio::join!(notice, pending.confirm());
                 send_idle_receipt(&config, outcome, lang).await;
+                if let Some((state, sid, targets, receipts)) = read {
+                    if matches!(outcome, SubmitOutcome::Started | SubmitOutcome::Interjected) {
+                        spawn_read_receipts(&state, &sid, targets, receipts);
+                    }
+                }
             });
             return Handled::Silent;
         }
@@ -415,7 +480,7 @@ async fn dispatch_in(
                     is_cli(&r) && r["sessionId"] == sid && r["state"] == "working"
                 }) =>
             {
-                return working();
+                return working().await;
             }
             Err(ThreadState::Unloaded) if result == SubmitOutcome::Working => {
                 return Handled::Idle(SubmitOutcome::Unloaded);
@@ -1011,6 +1076,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_queued_read_keeps_the_retired_number_and_original_sender() {
+        for rebind in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let config = configured(&state);
+            let sid = "retired";
+            retire(&state, sid);
+            state
+                .interject
+                .append_feishu(sid, "first", &feishu_queue_owner(&config));
+            for i in 0..20 {
+                state.agents.apply_event(
+                    AgentKind::Claude,
+                    LifecycleEvent::SessionEnd,
+                    &format!("later-{i}"),
+                    None,
+                    None,
+                    0,
+                );
+            }
+            assert!(find_agent_by_session(&state.agents.snapshot(), sid).is_none());
+            assert!(!state.agents.prune_interjections(&state.interject));
+            let PollOutcome::Message {
+                delivery,
+                receipt_channels,
+            } = state.interject.poll(sid)
+            else {
+                panic!("retirement must preserve the pending message")
+            };
+            let reads = std::sync::Mutex::new(Vec::new());
+            let (queued, pending) = tokio::sync::watch::channel(());
+            let mut read = Box::pin(read_receipts(
+                &state,
+                sid,
+                delivery.read_receipts(receipt_channels),
+                vec![pending],
+                async |channel: &str, to: &AppConfig, text: &str| {
+                    assert_eq!(channel, "feishu");
+                    assert_eq!(to.channels.feishu.open_id, config.channels.feishu.open_id);
+                    reads.lock().unwrap().push(text.to_owned());
+                    Ok(())
+                },
+            ));
+            assert!(!receipt_ready(read.as_mut()));
+            if rebind {
+                state.config.lock().unwrap().channels.feishu.open_id = "other".into();
+            }
+            drop(queued);
+            read.await;
+            if rebind {
+                assert!(reads.lock().unwrap().is_empty());
+            } else {
+                let expected = crate::i18n::tr(Lang::current(), "autoChannel.msgReadReceipt")
+                    .replace("{id}", "1");
+                assert_eq!(*reads.lock().unwrap(), [expected]);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_retired_thread_can_receive_a_fresh_numbered_message() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
@@ -1219,7 +1344,14 @@ mod tests {
         assert!(state
             .agents
             .record_codex_check(sid, check, ThreadState::Unloaded, None));
-        let result = deliver_explicit_msg(&state, "feishu", sid, "hello", Lang::En);
+        let result = deliver_explicit_msg(
+            &state,
+            "feishu",
+            sid,
+            "hello",
+            Lang::En,
+            &state.config_snapshot(),
+        );
         assert_eq!(state.interject.pending_count(sid), 0);
         assert_eq!(
             result.err(),
@@ -1473,6 +1605,80 @@ mod tests {
         server.await.unwrap();
         assert!(matches!(result, Handled::Reply(..)));
         assert_eq!(state.interject.pending_count(sid), 1);
+    }
+
+    #[tokio::test]
+    async fn a_later_idle_command_follows_unread_working_text_in_the_same_input() {
+        for ended in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let config = configured(&state);
+            let (home, server, sid, text) = codex_cli::idle_target_fixture();
+            let (first, second) = text.split_once("\n\n").unwrap();
+            let kind = AgentKind::Codex;
+            state.agents.upsert_working(kind, sid, None, None);
+            let queued =
+                dispatch(&state, &config, &event("a"), 1, first, Lang::En, dir.path()).await;
+            assert!(matches!(queued, Handled::Reply(_, Some(_))));
+            drop(queued);
+            assert_eq!(state.interject.full_text(sid), first);
+            if ended {
+                state.agents.apply_observed(
+                    kind,
+                    crate::agents::LifecycleEvent::TurnEnd,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    None,
+                );
+            }
+            let profiles = |_: &str| Ok(vec![home.path().to_owned()]);
+            for id in ["b", "a", "b"] {
+                let result = dispatch_in(
+                    &state,
+                    &config,
+                    &event(id),
+                    1,
+                    second,
+                    Lang::En,
+                    (dir.path(), profiles),
+                )
+                .await;
+                assert!(matches!(result, Handled::Silent));
+            }
+            // The fixture accepts exactly one start, with the two original paragraphs in order.
+            server.await.unwrap();
+            assert_eq!(state.interject.pending_count(sid), 0);
+            assert!(matches!(state.interject.poll(sid), PollOutcome::None));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_idle_command_never_absorbs_an_unrelated_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let (home, server, sid) = codex_cli::preflight_fixture();
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        state
+            .interject
+            .append(sid, "private draft", Vec::new(), Some("slack"));
+        let result = dispatch_in(
+            &state,
+            &config,
+            &event("later"),
+            1,
+            "new",
+            Lang::En,
+            (dir.path(), |_: &str| Ok(vec![home.path().to_owned()])),
+        )
+        .await;
+        assert!(matches!(result, Handled::Reply(text, None) if text.contains("not sent")));
+        server.await.unwrap();
+        assert_eq!(state.interject.full_text(sid), "private draft");
     }
 
     #[tokio::test]
@@ -1765,7 +1971,8 @@ mod tests {
         }
         assert_eq!(state.interject.pending_count(sid), 2);
         let PollOutcome::Message {
-            receipt_channels, ..
+            receipt_channels,
+            delivery,
         } = state.interject.poll(sid)
         else {
             panic!("missing delivery")
@@ -1781,7 +1988,13 @@ mod tests {
             .feishu
             .app_secret
             .clear();
-        spawn_read_receipts(&state, sid, receipt_channels, Vec::new());
+        spawn_read_receipts(
+            &state,
+            sid,
+            delivery.read_receipts(receipt_channels),
+            Vec::new(),
+        );
+        drop(delivery);
         assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
 
         state.config.lock().unwrap().channels.feishu.enabled = false;
@@ -1792,14 +2005,22 @@ mod tests {
         let PollOutcome::Hold(rx) = state.interject.poll(sid) else {
             panic!("no hook waiting")
         };
-        let Handled::Reply(receipt, None) = send("immediate").await else {
+        let hook = async {
+            let WaitOutcome::Feishu { id, turn, written } = rx.await.unwrap() else {
+                panic!("missing wakeup")
+            };
+            let batch = state.interject.take_held_feishu(sid, &id, turn).unwrap();
+            assert_eq!(batch.text, "hello");
+            written.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(send("immediate"), hook);
+        let Handled::Reply(receipt, None) = result else {
             panic!("missing immediate receipt")
         };
         assert_eq!(
             receipt,
             crate::i18n::tr(Lang::En, "autoChannel.msgDeliveredNow")
         );
-        assert!(matches!(rx.await.unwrap(), WaitOutcome::Message(_)));
         assert_eq!(state.interject.pending_count(sid), 0);
         assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
     }

@@ -41,6 +41,7 @@ async fn submit_idle(
             }
             Ok(())
         },
+        |(), text| Ok(text.to_owned()),
     )
     .await
 }

@@ -47,6 +47,10 @@ impl InterjectReply {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InterjectEntry {
     id: String,
+    // Only an authenticated, numbered Feishu CLI command can set this digest.
+    feishu_owner: Option<String>,
+    // An unnumbered append can arrive while a held hook or answer is writing.
+    unscoped_feishu: bool,
     text: String,
     attachments: Vec<FileAttachment>,
     reply: Option<InterjectReply>,
@@ -72,6 +76,8 @@ impl InterjectEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterjectDelivery {
     entries: Vec<InterjectEntry>,
+    // A later input must not overtake a batch while its writer can still restore it.
+    writing: std::sync::Arc<()>,
     pub text: String,
     pub attachments: Vec<FileAttachment>,
 }
@@ -85,9 +91,14 @@ impl InterjectDelivery {
             .collect();
         Self {
             entries,
+            writing: std::sync::Arc::new(()),
             text,
             attachments,
         }
+    }
+
+    pub(crate) fn read_receipts(&self, channels: Vec<String>) -> ReadReceipts {
+        ReadReceipts::for_batch(channels, self.entries.iter())
     }
 
     pub fn interjections(&self) -> Vec<Interjection> {
@@ -108,11 +119,41 @@ impl InterjectDelivery {
     }
 }
 
+/// Bind numbered receipts to the bot and sender that queued the text.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReadReceipts {
+    pub channels: Vec<String>,
+    pub feishu_owner: Option<String>,
+}
+
+impl ReadReceipts {
+    fn for_batch<'a>(
+        mut channels: Vec<String>,
+        entries: impl Iterator<Item = &'a InterjectEntry>,
+    ) -> Self {
+        let mut owners = entries.filter_map(|entry| entry.feishu_owner.as_ref());
+        let feishu_owner = owners.next().cloned();
+        if owners.any(|owner| Some(owner) != feishu_owner.as_ref()) {
+            channels.retain(|channel| channel != "feishu");
+        }
+        Self {
+            channels,
+            feishu_owner,
+        }
+    }
+}
+
 /// Hold 之后等待的结果（daemon 内部：提交/取消唤醒等待中的 hook 连接）。
 #[derive(Debug)]
 pub enum WaitOutcome {
     /// 有消息 → hook 输出 deny+消息。
     Message(InterjectDelivery),
+    #[cfg(target_os = "macos")]
+    Feishu {
+        id: String,
+        turn: Option<Weak<()>>,
+        written: oneshot::Sender<()>,
+    },
     /// 放行（composer 取消 / 关窗 / 消息被并发的另一个 hook 拿走）。
     Release,
     /// A Stop gate hold only (Antigravity): the wait ended without a card to raise, because the
@@ -148,6 +189,7 @@ fn turn_expired(turn: Option<&Weak<()>>) -> bool {
 /// 单 session 的插话状态。
 #[derive(Default)]
 struct Entry {
+    writing: Weak<()>,
     /// 待送达条目（弹窗提交＝整体覆盖；IM `/msg`＝追加；消费时按空行拼接一次性送达）。
     entries: Vec<InterjectEntry>,
     /// 待「已阅读」回执的来源渠道（去重，spec agent-interject D9 追加）：仅 IM `/msg` **排队**
@@ -161,7 +203,54 @@ struct Entry {
 
 impl Entry {
     fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.composers == 0 && self.waiters.is_empty()
+        self.entries.is_empty()
+            && self.composers == 0
+            && self.waiters.is_empty()
+            && self.writing.strong_count() == 0
+    }
+
+    fn take_delivery(&mut self) -> InterjectDelivery {
+        let entries = std::mem::take(&mut self.entries);
+        self.track(entries)
+    }
+
+    fn track(&mut self, entries: Vec<InterjectEntry>) -> InterjectDelivery {
+        let batch = InterjectDelivery::from_entries(entries);
+        self.writing = std::sync::Arc::downgrade(&batch.writing);
+        batch
+    }
+
+    fn snapshot(&self) -> Vec<(String, Interjection)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.id.clone(), entry.interjection()))
+            .collect()
+    }
+
+    /// A partial read can finish the numbered Feishu input while leaving
+    /// unrelated appends for the next consumer.
+    fn take_feishu_receipt(&mut self) -> Vec<String> {
+        if !self
+            .entries
+            .iter()
+            .any(|e| e.feishu_owner.is_some() || e.unscoped_feishu)
+        {
+            if let Some(index) = self.receipt_channels.iter().position(|ch| ch == "feishu") {
+                return vec![self.receipt_channels.remove(index)];
+            }
+        }
+        Vec::new()
+    }
+
+    fn finish_session(&mut self) -> bool {
+        let had = !self.entries.is_empty() || self.writing.strong_count() != 0;
+        self.writing = Weak::new();
+        self.entries.clear();
+        self.receipt_channels.clear();
+        for w in self.waiters.drain(..) {
+            let _ = w.sender.send(WaitOutcome::Release);
+        }
+        had
     }
 
     fn prune_waiters(&mut self) {
@@ -184,6 +273,10 @@ struct Persisted {
     attachments: HashMap<String, Vec<Vec<FileAttachment>>>,
     #[serde(default)]
     ids: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    // A null value marks Feishu input without a numbered sender binding.
+    // An absent key must not inherit the channel of a different pending entry.
+    feishu_owners: HashMap<String, Option<String>>,
     #[serde(default)]
     replies: HashMap<String, Vec<Option<InterjectReply>>>,
     /// session → 待「已阅读」回执的来源渠道。老文件无此字段 → 默认空（向后兼容，不动 `sessions` 格式）。
@@ -289,6 +382,8 @@ impl InterjectStore {
                             .cloned()
                             .unwrap_or_else(|| legacy_id(&sid, index, &text, &attachments));
                         InterjectEntry {
+                            feishu_owner: parsed.feishu_owners.get(&id).cloned().flatten(),
+                            unscoped_feishu: matches!(parsed.feishu_owners.get(&id), Some(None)),
                             id,
                             text,
                             attachments,
@@ -340,6 +435,12 @@ impl InterjectStore {
 
     fn snapshot_for_disk(map: &HashMap<String, Entry>) -> Persisted {
         Persisted {
+            feishu_owners: map
+                .values()
+                .flat_map(|e| &e.entries)
+                .filter(|item| item.feishu_owner.is_some() || item.unscoped_feishu)
+                .map(|item| (item.id.clone(), item.feishu_owner.clone()))
+                .collect(),
             sessions: map
                 .iter()
                 .filter(|(_, e)| !e.entries.is_empty())
@@ -417,6 +518,8 @@ impl InterjectStore {
         if !text.is_empty() || !attachments.is_empty() {
             e.entries.push(InterjectEntry {
                 id: uuid::Uuid::new_v4().to_string(),
+                feishu_owner: None,
+                unscoped_feishu: false,
                 text: text.to_string(),
                 attachments,
                 reply: None,
@@ -456,6 +559,8 @@ impl InterjectStore {
             .entries
             .push(InterjectEntry {
                 id: uuid::Uuid::new_v4().to_string(),
+                feishu_owner: None,
+                unscoped_feishu: false,
                 text: text.to_owned(),
                 attachments: normalize_attachments(attachments),
                 reply: Some(reply),
@@ -471,6 +576,122 @@ impl InterjectStore {
             map.remove(session_id);
         }
         saved
+    }
+
+    /// Register the input before waking a held hook. The notification owns no text.
+    /// Only a successful second frame can acknowledge immediate delivery.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn append_feishu(
+        &self,
+        session_id: &str,
+        text: &str,
+        owner: &str,
+    ) -> (usize, Option<oneshot::Receiver<()>>) {
+        let mut map = self.inner.lock().unwrap();
+        let e = map.entry(session_id.to_owned()).or_default();
+        let id = uuid::Uuid::new_v4().to_string();
+        e.entries.push(InterjectEntry {
+            id: id.clone(),
+            text: text.trim().to_owned(),
+            attachments: Vec::new(),
+            reply: None,
+            feishu_owner: Some(owner.to_owned()),
+            unscoped_feishu: false,
+        });
+        if !e.receipt_channels.iter().any(|ch| ch == "feishu") {
+            e.receipt_channels.push("feishu".to_owned());
+        }
+        let mut ack = None;
+        for waiter in e.waiters.drain(..) {
+            if ack.is_some()
+                || turn_expired(waiter.turn.as_ref())
+                || e.entries.len() != 1
+                || e.writing.strong_count() != 0
+            {
+                let _ = waiter.sender.send(WaitOutcome::Release);
+                continue;
+            }
+            let (written, received) = oneshot::channel();
+            if waiter
+                .sender
+                .send(WaitOutcome::Feishu {
+                    id: id.clone(),
+                    turn: waiter.turn,
+                    written,
+                })
+                .is_ok()
+            {
+                ack = Some(received);
+            }
+        }
+        (e.entries.len(), ack)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn merge_text(older: &InterjectDelivery, body: &str) -> String {
+        format!("{}{JOIN_SEP}{body}", older.text)
+    }
+
+    /// A delayed wakeup cannot claim an edit, a later batch or another turn's input.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_held_feishu(
+        &self,
+        sid: &str,
+        id: &str,
+        turn: Option<Weak<()>>,
+    ) -> Option<InterjectDelivery> {
+        let mut map = self.inner.lock().unwrap();
+        let e = map.get_mut(sid)?;
+        let first = e.entries.first()?;
+        if turn_expired(turn.as_ref())
+            || e.writing.strong_count() != 0
+            || first.id != id
+            || first.feishu_owner.is_none()
+        {
+            return None;
+        }
+        let first = e.entries.remove(0);
+        e.take_feishu_receipt();
+        Some(e.track(vec![first]))
+    }
+
+    /// Claim only numbered text from this bot and sender. Save removal before
+    /// writing to Codex so that a restart cannot replay an uncertain delivery.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn take_idle_feishu(
+        &self,
+        sid: &str,
+        owner: &str,
+    ) -> Result<Option<InterjectDelivery>, ()> {
+        let _persist = self.persist_lock.lock().unwrap();
+        let mut map = self.inner.lock().unwrap();
+        let Some(e) = map.get_mut(sid) else {
+            return Ok(None);
+        };
+        if e.writing.strong_count() != 0 {
+            return Err(());
+        }
+        if e.entries.is_empty() {
+            return Ok(None);
+        }
+        if e.entries.iter().any(|entry| {
+            entry.feishu_owner.as_deref() != Some(owner)
+                || entry.reply.is_some()
+                || !entry.attachments.is_empty()
+                || entry.text.trim().is_empty()
+        }) || e.receipt_channels != ["feishu"]
+        {
+            return Err(());
+        }
+        let delivery = e.take_delivery();
+        let receipts = std::mem::take(&mut e.receipt_channels);
+        let snapshot = Self::snapshot_for_disk(&map);
+        drop(map);
+        if Self::write_snapshot(&self.path, &snapshot).is_err() {
+            self.requeue_front(sid, delivery, receipts);
+            return Err(());
+        }
+        Ok(Some(delivery))
     }
 
     fn append_pending(
@@ -495,6 +716,8 @@ impl InterjectStore {
         let e = map.entry(session_id.to_string()).or_default();
         e.entries.push(InterjectEntry {
             id: uuid::Uuid::new_v4().to_string(),
+            feishu_owner: None,
+            unscoped_feishu: receipt_channel == Some("feishu"),
             text: text.to_string(),
             attachments,
             reply,
@@ -585,32 +808,55 @@ impl InterjectStore {
         })
     }
 
+    /// Reserve the same input as a poll until the answer commits or is abandoned.
+    pub(crate) fn snapshot_for_answer(
+        &self,
+        session_id: &str,
+        owner: Weak<()>,
+    ) -> Vec<(String, Interjection)> {
+        let mut map = self.inner.lock().unwrap();
+        let Some(entry) = map.get_mut(session_id) else {
+            return Vec::new();
+        };
+        if entry.entries.is_empty() || entry.writing.strong_count() != 0 {
+            return Vec::new();
+        }
+        entry.writing = owner;
+        entry.snapshot()
+    }
+
+    #[cfg(test)]
     pub(crate) fn snapshot(&self, session_id: &str) -> Vec<(String, Interjection)> {
-        let map = self.inner.lock().unwrap();
-        map.get(session_id)
-            .map(|e| {
-                e.entries
-                    .iter()
-                    .map(|entry| (entry.id.clone(), entry.interjection()))
-                    .collect()
-            })
+        self.inner
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .map(Entry::snapshot)
             .unwrap_or_default()
     }
 
-    /// Returns the session's receipt channels only when removal drains the queue.
-    pub(crate) fn remove_delivered(&self, session_id: &str, ids: &[String]) -> Option<Vec<String>> {
+    pub(crate) fn remove_delivered(
+        &self,
+        session_id: &str,
+        ids: &[String],
+    ) -> Option<ReadReceipts> {
         let mut map = self.inner.lock().unwrap();
         let entry = map.get_mut(session_id)?;
-        let before = entry.entries.len();
-        entry.entries.retain(|entry| !ids.contains(&entry.id));
-        if entry.entries.len() == before {
+        let removed: Vec<_> = entry
+            .entries
+            .extract_if(.., |e| ids.contains(&e.id))
+            .collect();
+        if removed.is_empty() {
             return None;
         }
-        let receipts = if entry.entries.is_empty() {
+        let channels = if entry.entries.is_empty() {
             std::mem::take(&mut entry.receipt_channels)
+        } else if removed.iter().any(|e| e.feishu_owner.is_some()) {
+            entry.take_feishu_receipt()
         } else {
             Vec::new()
         };
+        let receipts = ReadReceipts::for_batch(channels, removed.iter());
         if entry.is_empty() {
             map.remove(session_id);
         }
@@ -652,8 +898,11 @@ impl InterjectStore {
         let Some(e) = map.get_mut(session_id) else {
             return PollOutcome::None;
         };
+        if e.writing.strong_count() != 0 {
+            return PollOutcome::None;
+        }
         if !e.entries.is_empty() {
-            let delivery = InterjectDelivery::from_entries(std::mem::take(&mut e.entries));
+            let delivery = e.take_delivery();
             // 消费＝agent 已读：取出待回执来源渠道随消息交给调用方回推（D9）。
             let receipt_channels = std::mem::take(&mut e.receipt_channels);
             if e.is_empty() {
@@ -703,33 +952,25 @@ impl InterjectStore {
         let Some(e) = map.get_mut(session_id) else {
             return false;
         };
-        let had = !e.entries.is_empty();
-        // 会话结束＝残留消息不会被消费 → 不回执（Q2）。
-        e.entries.clear();
-        e.receipt_channels.clear();
-        for w in e.waiters.drain(..) {
-            let _ = w.sender.send(WaitOutcome::Release);
-        }
+        let had = e.finish_session();
         if e.is_empty() {
             map.remove(session_id);
         }
         had
     }
 
-    /// 周期清理：不在 `keep` 集合（注册表活动 session）里的会话按 `remove_session` 处理
-    /// （兜底漏 session-end 事件 / daemon 停机期间结束的会话）。返回是否有条目被清。
-    pub fn retain_sessions(&self, keep: &[String]) -> bool {
-        let sids: Vec<String> = {
-            let map = self.inner.lock().unwrap();
-            map.keys()
-                .filter(|k| !keep.iter().any(|s| s == *k))
-                .cloned()
-                .collect()
-        };
+    /// Check registration and remove stale entries in the same critical section.
+    /// The caller holds the registry lock, then we take the queue lock.
+    pub(crate) fn retain_sessions(&self, keep: impl Fn(&str, bool) -> bool) -> bool {
         let mut changed = false;
-        for sid in sids {
-            changed |= self.remove_session(&sid);
-        }
+        self.inner.lock().unwrap().retain(|sid, entry| {
+            let unread = entry.writing.strong_count() != 0
+                || entry.entries.iter().any(|e| e.feishu_owner.is_some());
+            if !keep(sid, unread) {
+                changed |= entry.finish_session();
+            }
+            !entry.is_empty()
+        });
         changed
     }
 
@@ -745,7 +986,17 @@ impl InterjectStore {
             return;
         }
         let mut map = self.inner.lock().unwrap();
-        let entry = map.entry(session_id.to_string()).or_default();
+        // SessionEnd invalidates old writes even if the same ID has reopened.
+        let Some(entry) = map.get_mut(session_id) else {
+            return;
+        };
+        if !entry
+            .writing
+            .ptr_eq(&std::sync::Arc::downgrade(&delivery.writing))
+        {
+            return;
+        }
+        entry.writing = Weak::new();
         let mut restored = delivery.entries;
         restored.append(&mut entry.entries);
         entry.entries = restored;
@@ -762,12 +1013,12 @@ impl InterjectStore {
     /// 若有存活的等待者则把当前队列整体交付给其中一个（其余 Release）并清空队列。
     /// 无等待者 / 队列为空则不动。
     fn try_deliver(e: &mut Entry) {
-        if e.entries.is_empty() || e.waiters.is_empty() {
+        if e.entries.is_empty() || e.waiters.is_empty() || e.writing.strong_count() != 0 {
             // An empty submission leaves the composer open and live hooks waiting.
             e.prune_waiters();
             return;
         }
-        let delivery = InterjectDelivery::from_entries(e.entries.clone());
+        let delivery = e.track(e.entries.clone());
         let mut delivered = false;
         for w in e.waiters.drain(..) {
             if delivered || turn_expired(w.turn.as_ref()) {
@@ -916,13 +1167,15 @@ mod tests {
         let (later_id, _) = store.snapshot("s").pop().unwrap();
 
         assert_eq!(
-            store.remove_delivered("s", std::slice::from_ref(&first_id)),
+            store
+                .remove_delivered("s", std::slice::from_ref(&first_id))
+                .map(|r| r.channels),
             Some(vec![])
         );
         assert_eq!(store.remove_delivered("s", &[first_id]), None);
         assert_eq!(store.queued_text("s"), "later");
         assert_eq!(
-            store.remove_delivered("s", &[later_id]),
+            store.remove_delivered("s", &[later_id]).map(|r| r.channels),
             Some(vec!["slack".into(), "ios:phone".into()])
         );
     }
@@ -1018,6 +1271,197 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_merge_accepts_only_the_original_feishu_text_and_checkpoints_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.json");
+        let s = InterjectStore::at(path.clone());
+        assert_eq!(s.append_feishu("sid", "one", "first").0, 1);
+        assert_eq!(s.append_feishu("sid", "two", "first").0, 2);
+        s.persist();
+        let s = InterjectStore::load_from(&path);
+        assert!(s.take_idle_feishu("sid", "other").is_err());
+        assert_eq!(s.pending_count("sid"), 2);
+        let older = s.take_idle_feishu("sid", "first").unwrap().unwrap();
+        assert_eq!(older.text, "one\n\ntwo");
+        assert_eq!(s.pending_count("sid"), 0);
+        assert_eq!(InterjectStore::load_from(&path).pending_count("sid"), 0);
+        assert!(s.take_idle_feishu("sid", "first").is_err());
+        s.requeue_front("sid", older, vec!["feishu".into()]);
+        s.append("sid", "team", Vec::new(), Some("slack"));
+        assert!(s.take_idle_feishu("sid", "first").is_err());
+        assert_eq!(s.full_text("sid"), "one\n\ntwo\n\nteam");
+        s.submit("sid", "draft", Vec::new());
+        s.append_feishu("sid", "three", "first");
+        assert!(s.take_idle_feishu("sid", "first").is_err());
+        assert_eq!(s.full_text("sid"), "draft\n\nthree");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unwritable_checkpoint_keeps_the_whole_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pending.json");
+        std::fs::create_dir(&path).unwrap();
+        let s = InterjectStore::at(path);
+        s.append_feishu("s", "first", "scope");
+        assert!(s.take_idle_feishu("s", "scope").is_err());
+        assert_eq!(s.full_text("s"), "first");
+        assert!(
+            matches!(s.poll("s"), PollOutcome::Message { receipt_channels, .. } if receipt_channels == ["feishu"])
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn losing_a_held_receiver_or_its_turn_leaves_the_input_for_the_next_consumer() {
+        for ended in [false, true] {
+            let s = InterjectStore::new();
+            s.composer_opened("s");
+            let active = Arc::new(());
+            let PollOutcome::Hold(mut rx) = s.poll_for_turn("s", Arc::downgrade(&active)) else {
+                panic!()
+            };
+            let (_, written) = s.append_feishu("s", "original", "scope");
+            if ended {
+                drop(active);
+                let WaitOutcome::Feishu { id, turn, .. } = rx.try_recv().unwrap() else {
+                    panic!()
+                };
+                assert!(s.take_held_feishu("s", &id, turn).is_none());
+            }
+            drop(rx);
+            assert!(written.unwrap().blocking_recv().is_err());
+            let PollOutcome::Message {
+                delivery,
+                receipt_channels,
+            } = s.poll("s")
+            else {
+                panic!()
+            };
+            assert_eq!(delivery.text, "original");
+            assert_eq!(receipt_channels, ["feishu"]);
+            assert!(s.take_idle_feishu("s", "scope").is_err());
+            drop(delivery);
+            assert!(s.take_idle_feishu("s", "scope").unwrap().is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn answering_and_held_hooks_share_one_delivery() {
+        let store = InterjectStore::new();
+        store.composer_opened("s");
+        let PollOutcome::Hold(mut rx) = store.poll("s") else {
+            panic!()
+        };
+        store.append_feishu("s", "one", "scope");
+        let WaitOutcome::Feishu { id, turn, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let answer = Arc::new(());
+        let entries = store.snapshot_for_answer("s", Arc::downgrade(&answer));
+        assert_eq!(entries[0].0, id);
+        assert!(store.take_held_feishu("s", &id, turn).is_none());
+        assert!(matches!(store.poll("s"), PollOutcome::None));
+        assert!(store.take_idle_feishu("s", "scope").is_err());
+        assert!(store.snapshot_for_answer("s", Weak::new()).is_empty());
+        drop(answer);
+        assert!(matches!(store.poll("s"), PollOutcome::Message { .. }));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn held_feishu_delivery_leaves_a_later_append_and_its_receipt() {
+        let store = InterjectStore::new();
+        store.composer_opened("s");
+        let PollOutcome::Hold(mut rx) = store.poll("s") else {
+            panic!()
+        };
+        store.append_feishu("s", "one", "scope");
+        store.append("s", "two", vec![], Some("slack"));
+        let WaitOutcome::Feishu { id, turn, .. } = rx.try_recv().unwrap() else {
+            panic!()
+        };
+        let first = store
+            .take_held_feishu("s", &id, turn)
+            .expect("the original input");
+        assert_eq!(first.text, "one");
+        assert!(matches!(store.poll("s"), PollOutcome::None));
+        drop(first);
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = store.poll("s")
+        else {
+            panic!()
+        };
+        assert_eq!(delivery.text, "two");
+        assert_eq!(receipt_channels, ["slack"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ended_session_cannot_recover_an_old_failed_write() {
+        let store = InterjectStore::new();
+        store.append_feishu("s", "one", "scope");
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = store.poll("s")
+        else {
+            panic!()
+        };
+        store.remove_session("s");
+        store.append_feishu("s", "two", "scope");
+        store.requeue_front("s", delivery, receipt_channels);
+        assert_eq!(store.full_text("s"), "two");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pending_hook_writes_cannot_be_overtaken_by_idle_input() {
+        let store = InterjectStore::new();
+        store.append("s", "one", vec![], Some("slack"));
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = store.poll("s")
+        else {
+            panic!()
+        };
+        assert!(store.take_idle_feishu("s", "scope").is_err());
+        store.requeue_front("s", delivery, receipt_channels);
+        assert_eq!(store.full_text("s"), "one");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn queued_reads_belong_to_the_consumed_sender_and_not_to_later_appends() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("pending.json");
+        let s = InterjectStore::at(path.clone());
+        s.append_feishu("s", "first", "original");
+        let id = s.snapshot("s")[0].0.clone();
+        s.append("s", "second", Vec::new(), Some("slack"));
+        s.persist();
+        let s = InterjectStore::load_from(&path);
+        let read = s.remove_delivered("s", &[id]).unwrap();
+        assert_eq!(read.channels, ["feishu"]);
+        assert_eq!(read.feishu_owner.as_deref(), Some("original"));
+        s.append_feishu("s", "third", "original");
+        s.append_feishu("s", "fourth", "new");
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = s.poll("s")
+        else {
+            panic!()
+        };
+        assert_eq!(delivery.read_receipts(receipt_channels).channels, ["slack"]);
+    }
+
     #[test]
     fn expired_hold_leaves_the_message_and_receipt_for_the_next_turn() {
         let store = InterjectStore::new();
@@ -1046,6 +1490,7 @@ mod tests {
         assert_eq!(delivery.text, "next");
         assert_eq!(receipt_channels, ["feishu"]);
         assert_eq!(store.pending_count("s"), 0);
+        drop(delivery);
         let PollOutcome::Hold(mut next) = store.poll_for_turn("s", Arc::downgrade(&current)) else {
             panic!("the composer must still be open")
         };
@@ -1125,17 +1570,33 @@ mod tests {
         assert_eq!(s.pending_count("s2"), 0);
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_retired_cli_keeps_unread_feishu_text_until_submission_or_session_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = InterjectStore::at(dir.path().join("pending.json"));
+        s.append_feishu("cli", "earlier", "owner");
+        s.append("ordinary", "other", vec![], Some("feishu"));
+        s.append_feishu("unknown", "unregistered", "owner");
+        assert!(s.retain_sessions(|sid, unread| sid != "unknown" && unread));
+        assert_eq!(s.full_text("cli"), "earlier");
+        assert_eq!(s.pending_count("unknown"), 0);
+        assert_eq!(s.pending_count("ordinary"), 0);
+        assert!(s.remove_session("cli"));
+        assert_eq!(s.pending_count("cli"), 0);
+    }
+
     #[test]
     fn retain_sessions_prunes_unknown() {
         let s = InterjectStore::new();
         s.submit("alive", "a", Vec::new());
         s.submit("gone", "b", Vec::new());
-        assert!(s.retain_sessions(&["alive".to_string()]));
+        assert!(s.retain_sessions(|sid, _| sid == "alive"));
         assert_eq!(s.pending_count("alive"), 1);
         assert_eq!(s.pending_count("gone"), 0);
         assert_eq!(s.pending_sessions(), vec!["alive".to_string()]);
         // 再清一遍无变化。
-        assert!(!s.retain_sessions(&["alive".to_string()]));
+        assert!(!s.retain_sessions(|sid, _| sid == "alive"));
     }
 
     #[test]
