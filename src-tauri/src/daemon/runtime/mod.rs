@@ -2052,13 +2052,17 @@ struct SessionInterjections {
 }
 
 impl SessionInterjections {
-    /// `None` while the Agent-notes switch is off (docs/specs/agent-notes.md D24): queued messages
-    /// then wait for the Agent's next tool call, as they did before answers carried them.
+    /// The switch controls new answers. An accepted answer already owns its saved
+    /// entries and must still remove those IDs after a successful restore.
     fn for_task(
         state: &Arc<ServerState>,
         task: &TaskRequest,
+        saved_decision: Option<&serde_json::Value>,
     ) -> Option<Arc<dyn crate::app::coordinator::PendingInterjectionSource>> {
-        if !state.config_snapshot().experimental.agent_notes
+        let has_saved_input = saved_decision
+            .and_then(|decision| decision["interjection_ids"].as_array())
+            .is_some_and(|ids| !ids.is_empty());
+        if !(has_saved_input || state.config_snapshot().experimental.agent_notes)
             || task.popup_kind() != crate::ipc::PopupRequestKind::Ask
             || task.native_request_id.is_some()
             || task.ask_user_question
@@ -4234,9 +4238,9 @@ async fn handle_submit_recoverable(
     // user's behalf, or let it through marked as an escalation. This runs after the registry
     // refresh above (the session still counts as active) and before coalescing, so an automatic
     // reply never reaches the replay cache or the user's `ask-received` hook (spec N4).
-    let original = match recovery.as_ref().filter(|context| context.restoring) {
+    let (original, saved_decision) = match recovery.as_ref().filter(|context| context.restoring) {
         Some(context) => match context.store.request(&context.id) {
-            Ok(Some(saved)) => saved.request.show,
+            Ok(Some(saved)) => (saved.request.show, saved.decision),
             Ok(None) => {
                 log("saved request is missing during restoration");
                 return;
@@ -4246,7 +4250,7 @@ async fn handle_submit_recoverable(
                 return;
             }
         },
-        None => None,
+        None => (None, None),
     };
     if original.is_none()
         && notes::finish_receipt(&mut w, notes::saved_receipt(&task, recovery.as_deref())).await
@@ -4369,7 +4373,8 @@ async fn handle_submit_recoverable(
 
     let created = match recovery {
         Some(context) => {
-            let interjection_source = SessionInterjections::for_task(state, &task);
+            let interjection_source =
+                SessionInterjections::for_task(state, &task, saved_decision.as_ref());
             state.registry.create_recoverable(
                 task,
                 agent_console_session_id,
@@ -6991,6 +6996,14 @@ mod tests {
             task.questions.clone(),
             task.is_markdown,
         );
+        let saved_decision = recovery.as_ref().and_then(|context| {
+            context
+                .store
+                .request(&context.id)
+                .unwrap()
+                .unwrap()
+                .decision
+        });
         request.recovery = recovery;
         request.whats_next = task.whats_next;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -7003,7 +7016,9 @@ mod tests {
             Default::default(),
             false,
         );
-        if let Some(source) = super::SessionInterjections::for_task(state, task) {
+        if let Some(source) =
+            super::SessionInterjections::for_task(state, task, saved_decision.as_ref())
+        {
             coordinator.set_interjection_source(source);
         }
         (coordinator, rx)
@@ -7584,12 +7599,14 @@ mod tests {
         state
             .interject
             .append("session", "queued text", Vec::new(), None);
-        assert!(super::SessionInterjections::for_task(&state, &interject_task(false)).is_some());
+        assert!(
+            super::SessionInterjections::for_task(&state, &interject_task(false), None).is_some()
+        );
 
         state.config.lock().unwrap().experimental.agent_notes = false;
         for whats_next in [false, true] {
             let task = interject_task(whats_next);
-            assert!(super::SessionInterjections::for_task(&state, &task).is_none());
+            assert!(super::SessionInterjections::for_task(&state, &task, None).is_none());
             let context = interject_recovery(dir.path(), &task);
             let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
             assert!(coordinator.try_submit(interject_answer()));
@@ -7651,17 +7668,10 @@ mod tests {
         assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
     }
 
-    #[tokio::test]
-    async fn replay_after_interjection_decision_save_removes_only_saved_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("interject.json"),
-            r#"{"sessions":{"session":["before crash"]}}"#,
-        )
-        .unwrap();
-        let state = super::test_state(dir.path());
-        let task = interject_task(false);
-        let context = interject_recovery(dir.path(), &task);
+    fn save_answer_with_interjections(
+        state: &super::ServerState,
+        context: &crate::daemon::recovery::RequestContext,
+    ) {
         let (ids, interjections): (Vec<_>, Vec<_>) =
             state.interject.snapshot("session").into_iter().unzip();
         let answer = crate::models::ChannelResult {
@@ -7680,6 +7690,73 @@ mod tests {
                 })
             )
             .unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn restoring_an_answer_with_notes_off_does_not_repeat_its_feishu_input() {
+        for (whats_next, later) in [(false, false), (true, false), (false, true), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut task = interject_task(whats_next);
+            task.agent_kind = Some("codex".into());
+            let context = interject_recovery(dir.path(), &task);
+            let state = super::test_state(dir.path());
+            state.interject.append_feishu("session", "first", "owner");
+            state.interject.persist();
+            save_answer_with_interjections(&state, &context);
+            drop(state);
+
+            let restored = super::test_state(dir.path());
+            restored.config.lock().unwrap().experimental.agent_notes = false;
+            let (coordinator, mut rx) = interject_coordinator(&restored, &task, Some(context));
+            assert!(coordinator.restore_answer().unwrap());
+            if later {
+                restored
+                    .interject
+                    .append_feishu("session", "later", "owner");
+            }
+            assert!(restored
+                .interject
+                .take_idle_feishu("session", "owner")
+                .is_err());
+            assert_eq!(
+                rx.recv().await.unwrap().stdout,
+                "[user_interjection]\nfirst"
+            );
+            let from_disk = super::test_state(dir.path());
+            let pending = from_disk
+                .interject
+                .take_idle_feishu("session", "owner")
+                .unwrap();
+            if later {
+                let batch = pending.unwrap();
+                assert_eq!(batch.text, "later");
+                let read = batch.read_receipts(vec!["feishu".into()]);
+                assert_eq!(read.feishu_owner.as_deref(), Some("owner"));
+                assert_eq!(read.channels, ["feishu"]);
+                assert!(restored.interject_receipt_trace.lock().unwrap().is_empty());
+            } else {
+                assert!(pending.is_none());
+                assert_eq!(
+                    *restored.interject_receipt_trace.lock().unwrap(),
+                    vec![("session".to_string(), vec!["feishu".to_string()])]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_after_interjection_decision_save_removes_only_saved_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("interject.json"),
+            r#"{"sessions":{"session":["before crash"]}}"#,
+        )
+        .unwrap();
+        let state = super::test_state(dir.path());
+        let task = interject_task(false);
+        let context = interject_recovery(dir.path(), &task);
+        save_answer_with_interjections(&state, &context);
         drop(state);
 
         let restored = super::test_state(dir.path());

@@ -905,9 +905,8 @@ impl InterjectStore {
             let delivery = e.take_delivery();
             // 消费＝agent 已读：取出待回执来源渠道随消息交给调用方回推（D9）。
             let receipt_channels = std::mem::take(&mut e.receipt_channels);
-            if e.is_empty() {
-                map.remove(session_id);
-            }
+            // The delivery holds the writer until the frame succeeds or is requeued.
+            // retain_sessions removes an empty entry once the writer is gone.
             return PollOutcome::Message {
                 delivery,
                 receipt_channels,
