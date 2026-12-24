@@ -95,6 +95,33 @@ fn idle_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+struct IdleTimer {
+    last_active: Instant,
+    exiting: bool,
+}
+
+impl IdleTimer {
+    fn new() -> Self {
+        Self {
+            last_active: Instant::now(),
+            exiting: false,
+        }
+    }
+}
+
+fn begin_idle_exit(state: &Arc<ServerState>, timeout: Duration) -> bool {
+    let Some(mut idle) = idle_exit_ready(state, timeout) else {
+        return false;
+    };
+    idle.exiting = true;
+    true
+}
+
+#[cfg(test)]
+fn idle_exit_due(state: &Arc<ServerState>, timeout: Duration) -> bool {
+    idle_exit_ready(state, timeout).is_some()
+}
+
 /// Whether the daemon has been idle for `timeout` and should end itself (spec D18).
 ///
 /// It is idle with no request in flight, no card of its own waiting for the person, no
@@ -102,19 +129,22 @@ fn idle_timeout() -> Duration {
 /// drain for a version update is handled apart by `begin_drain`. A `/watch` subscription keeps it
 /// up as well, because its card has to refresh in place; the subscription ends with the Agent, so
 /// the wait is bounded.
-fn idle_exit_due(state: &Arc<ServerState>, timeout: Duration) -> bool {
+fn idle_exit_ready(
+    state: &Arc<ServerState>,
+    timeout: Duration,
+) -> Option<std::sync::MutexGuard<'_, IdleTimer>> {
     // A card the daemon holds for the person (a todo's question, a note, a report, an Agent's
     // failure) has no caller waiting, so `active_count` leaves it out: a replacement daemon takes
     // it over from its saved record. Nothing takes over when the daemon ends itself, and the card
     // would be gone from every screen until some command started the daemon again. Waiting for the
     // person is activity, and the idle wait starts once the last such card has gone.
     if state.registry.held_count() > 0 || state.popup_inbox.lock().unwrap().workspace_open {
-        if let Ok(mut last_active) = state.last_active.lock() {
-            *last_active = Instant::now();
+        if let Ok(mut idle) = state.idle.lock() {
+            idle.last_active = Instant::now();
         }
-        return false;
+        return None;
     }
-    state.active.load(Ordering::SeqCst) == 0
+    let ready = state.active.load(Ordering::SeqCst) == 0
         && replacement_drain_ready(state)
         && state.agents.working_count() == 0
         && !has_agent_subs(state)
@@ -128,12 +158,17 @@ fn idle_exit_due(state: &Arc<ServerState>, timeout: Duration) -> bool {
         // A phone watching an Agent live is the same kind of subscription.
         && ios_gateway(state).is_none_or(|gateway| {
             gateway.live_watch_count() == 0 && !gateway.has_active_peers_or_pending_pairing()
-        })
-        // An inbound command can start during the registry and storage checks above.
-        // Recheck activity while holding the timestamp lock used on completion.
-        && state.last_active.lock().is_ok_and(|last| {
-            last.elapsed() >= timeout && state.active.load(Ordering::SeqCst) == 0
-        })
+        });
+    if !ready {
+        return None;
+    }
+    // Hold admission closed between the final count check and the exit decision.
+    // Registry and storage checks above never run under this lock.
+    let idle = state.idle.lock().ok()?;
+    (!idle.exiting
+        && idle.last_active.elapsed() >= timeout
+        && state.active.load(Ordering::SeqCst) == 0)
+        .then_some(idle)
 }
 
 /// 「工作中」兜底超时秒数。默认 `WORKING_BACKSTOP_SECS`（30min），
@@ -424,7 +459,7 @@ struct ServerState {
     /// Connections and in-flight Feishu commands that prevent automatic idle exit.
     /// A listening IM channel alone contributes nothing to this count.
     active: AtomicUsize,
-    last_active: Mutex<Instant>,
+    idle: Mutex<IdleTimer>,
     shutdown: tokio::sync::Notify,
     /// 排空状态（graceful drain）：true 时拒绝新 Submit/Detect，在途请求服务到完结后退出。
     draining: AtomicBool,
@@ -537,18 +572,30 @@ impl Drop for FeishuRequest {
     }
 }
 
+#[derive(Debug)]
+struct IdleShutdown;
+
 impl ServerState {
-    fn begin_feishu_request(self: &Arc<Self>, channel_id: &str) -> Option<FeishuRequest> {
+    // Other channels run as usual. A closed Feishu listener must never fall
+    // through to the unguarded delivery path while cards are being finalized.
+    fn begin_feishu_request(
+        self: &Arc<Self>,
+        channel_id: &str,
+    ) -> Result<Option<FeishuRequest>, IdleShutdown> {
         if !cfg!(target_os = "macos") || channel_id != "feishu" {
-            return None;
+            return Ok(None);
+        }
+        let idle = self.idle.lock().map_err(|_| IdleShutdown)?;
+        if idle.exiting {
+            return Err(IdleShutdown);
         }
         self.active.fetch_add(1, Ordering::SeqCst);
-        Some(FeishuRequest(self.clone()))
+        Ok(Some(FeishuRequest(self.clone())))
     }
 
     fn finish_activity(&self) {
-        if let Ok(mut last) = self.last_active.lock() {
-            *last = Instant::now();
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.last_active = Instant::now();
         }
         self.active.fetch_sub(1, Ordering::SeqCst);
     }
@@ -587,7 +634,7 @@ fn test_state_with_native(
         restart_hold: Default::default(),
         started_at: 0,
         active: AtomicUsize::new(1),
-        last_active: Mutex::new(Instant::now()),
+        idle: Mutex::new(IdleTimer::new()),
         shutdown: Default::default(),
         drain_watch_started: AtomicBool::new(false),
         force_stop: AtomicBool::new(false),
@@ -1356,7 +1403,7 @@ async fn serve(
         restart_hold: restart_guard::HoldState::default(),
         started_at,
         active: AtomicUsize::new(0),
-        last_active: Mutex::new(Instant::now()),
+        idle: Mutex::new(IdleTimer::new()),
         shutdown: tokio::sync::Notify::new(),
         drain_watch_started: AtomicBool::new(false),
         force_stop: AtomicBool::new(false),
@@ -1531,7 +1578,7 @@ async fn serve(
                 {
                     continue;
                 }
-                if idle_exit_due(&state, timeout) {
+                if begin_idle_exit(&state, timeout) {
                     log("idle timeout reached; shutting down");
                     state.shutdown.notify_one();
                     break;
@@ -2662,19 +2709,44 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                     // Antigravity's `PreInvocation` can start a turn, and a hook held for an open
                     // composer must not lose that: it is answered after the event is applied.
                     let answer_after = interject_poll && kind == AgentKind::Antigravity;
-                    // An identified Codex tool can arrive after a different turn has started.
+                    // Take the batch under the turn guard, then release it before writing.
+                    // PID and workspace discovery can outlast the hook's first-frame timeout.
                     let check_turn = cfg!(target_os = "macos")
                         && interject_poll
                         && kind == AgentKind::Codex
-                        && ev == LifecycleEvent::Activity
-                        && observation
-                            .as_ref()
-                            .is_some_and(|report| report.turn_id.is_some());
-                    if interject_poll && !answer_after && !check_turn {
-                        if let Some(control) = answer_interject_poll(state, w, &session_id).await {
-                            return control;
+                        && ev == LifecycleEvent::Activity;
+                    let (poll_control, poll_display) = if check_turn {
+                        #[cfg(target_os = "macos")]
+                        let batch = state.agents.with_codex_poll(
+                            &session_id,
+                            observation.as_deref().unwrap_or(&Default::default()),
+                            |turn, display| {
+                                let batch = take_with_receipts(state, &session_id, || {
+                                    state.interject.poll_for_turn(&session_id, turn)
+                                });
+                                (batch, display)
+                            },
+                        );
+                        #[cfg(not(target_os = "macos"))]
+                        let batch = None;
+                        let Some((batch, display)) = batch else {
+                            no_interjection(w).await;
+                            continue;
+                        };
+                        (
+                            answer_interject_batch(state, w, &session_id, batch).await,
+                            Some(display),
+                        )
+                    } else {
+                        if interject_poll && !answer_after {
+                            if let Some(control) =
+                                answer_interject_poll(state, w, &session_id).await
+                            {
+                                return control;
+                            }
                         }
-                    }
+                        (None, None)
+                    };
 
                     // The sub-agents of an Antigravity conversation are folded into it (spec D17).
                     let folded = if kind == AgentKind::Antigravity {
@@ -2748,7 +2820,7 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                                 observation,
                             );
                         }
-                        let applied = state.agents.apply_observed(
+                        let applied = state.agents.apply_observed_after_poll(
                             kind,
                             ev,
                             &session_id,
@@ -2756,37 +2828,16 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                             cwd,
                             ts,
                             observation.as_deref(),
+                            poll_display.as_ref(),
                         );
-                        // Admission and dequeue can race another turn start. Recheck the
-                        // identity while taking the batch, then unlock before writing to IPC.
-                        #[cfg(target_os = "macos")]
-                        let batch = observation
-                            .as_deref()
-                            .filter(|_| check_turn && applied.accepted)
-                            .and_then(|report| report.turn_id.as_deref())
-                            .and_then(|turn| {
-                                state.agents.with_codex_turn(&session_id, turn, || {
-                                    take_with_receipts(state, &session_id, || {
-                                        state.interject.poll(&session_id)
-                                    })
-                                })
-                            });
-                        #[cfg(not(target_os = "macos"))]
-                        let batch = None;
-                        if !applied.accepted || (check_turn && batch.is_none()) {
-                            if check_turn {
-                                no_interjection(w).await;
-                            }
+                        // A newer turn can start during the write or metadata lookup.
+                        // Keep the first decision, but never apply stale bookkeeping.
+                        if !applied.accepted {
                             if applied.changed {
                                 state.agents.persist();
                             }
                             break 'apply;
                         }
-                        let poll_control = if let Some(batch) = batch {
-                            answer_interject_batch(state, w, &session_id, batch).await
-                        } else {
-                            None
-                        };
                         let mut changed = applied.changed;
                         if ev == LifecycleEvent::TurnStart {
                             state.agent_controls.cancel_unsubmitted(kind, &session_id);
@@ -2849,12 +2900,13 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                                 phase: crate::ipc::ToolPhase::Pre,
                                 name,
                                 object,
-                            }) => state.agents.set_current_tool(
+                            }) => state.agents.set_current_tool_after_poll(
                                 kind,
                                 &session_id,
                                 resolved_pid,
                                 name,
                                 object,
+                                poll_display.as_ref(),
                             ),
                             Some(crate::ipc::ToolReport {
                                 phase: crate::ipc::ToolPhase::Post,
@@ -2885,10 +2937,11 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                             )
                             .await;
                         }
-                        // A held poll still needs the accepted event's normal bookkeeping.
-                        if let Some(control) = poll_control {
-                            return control;
-                        }
+                    }
+                    // A held poll or failed write still owns this connection even
+                    // if a concurrent turn change made the activity stale.
+                    if let Some(control) = poll_control {
+                        return control;
                     }
                     if answer_after {
                         if let Some(control) = answer_interject_poll(state, w, &session_id).await {
@@ -6969,7 +7022,7 @@ mod tests {
         let long_ago = Instant::now()
             .checked_sub(Duration::from_secs(3_600))
             .expect("the machine has been up for an hour");
-        let quiet_for_an_hour = || *state.last_active.lock().unwrap() = long_ago;
+        let quiet_for_an_hour = || state.idle.lock().unwrap().last_active = long_ago;
 
         quiet_for_an_hour();
         assert!(
@@ -6977,7 +7030,7 @@ mod tests {
             "nothing asks anything of the daemon"
         );
         // Not yet: the daemon was active a moment ago.
-        *state.last_active.lock().unwrap() = Instant::now();
+        state.idle.lock().unwrap().last_active = Instant::now();
         assert!(!idle_exit_due(&state, timeout));
 
         // The cards the daemon keeps: a note, a report, a todo's question, an Agent's failure.
@@ -7010,6 +7063,29 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn automatic_exit_and_feishu_admission_have_one_order() {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::test_state(dir.path());
+        state.active.store(0, Ordering::SeqCst);
+        let command = state.begin_feishu_request("feishu").unwrap().unwrap();
+        assert!(!super::begin_idle_exit(&state, Duration::ZERO));
+        let receipt = state.begin_feishu_request("feishu").unwrap().unwrap();
+        drop(command);
+        assert!(!super::begin_idle_exit(&state, Duration::ZERO));
+        drop(receipt);
+
+        // The listener can still be connected while old cards are finalized.
+        assert!(super::begin_idle_exit(&state, Duration::ZERO));
+        assert!(state.begin_feishu_request("feishu").is_err());
+        assert!(state.begin_feishu_request("slack").unwrap().is_none());
+        assert_eq!(state.active.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn feishu_detached_receipt_holds_idle_exit_until_completion_or_cancellation() {
         use std::sync::atomic::Ordering;
@@ -7019,13 +7095,13 @@ mod tests {
         let state = super::test_state(dir.path());
         state.active.store(0, Ordering::SeqCst);
         let timeout = Duration::from_secs(60);
-        let expire = || *state.last_active.lock().unwrap() = Instant::now() - timeout;
-        assert!(state.begin_feishu_request("slack").is_none());
+        let expire = || state.idle.lock().unwrap().last_active = Instant::now() - timeout;
+        assert!(state.begin_feishu_request("slack").unwrap().is_none());
         for cancel in [false, true] {
             expire();
             assert!(idle_exit_due(&state, timeout));
-            let command = state.begin_feishu_request("feishu").unwrap();
-            let receipt = state.begin_feishu_request("feishu").unwrap();
+            let command = state.begin_feishu_request("feishu").unwrap().unwrap();
+            let receipt = state.begin_feishu_request("feishu").unwrap().unwrap();
             let (finish, waiting) = tokio::sync::oneshot::channel::<()>();
             let task = tokio::spawn(async move {
                 let _receipt = receipt;
@@ -7056,6 +7132,66 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn identified_codex_poll_writes_before_metadata_lookup() {
+        use crate::agents::{result::observation, LifecycleEvent};
+        use crate::ipc::{read_msg, InterjectAction, ServerMsg};
+        use std::future::Future;
+        use std::task::{Context, Waker};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::test_state(dir.path());
+        let sid = "test/first-tool";
+        let report = observation(
+            AgentKind::Codex,
+            LifecycleEvent::TurnStart,
+            Some(&serde_json::json!({"turn_id": "first"})),
+        );
+        state.agents.apply_observed(
+            AgentKind::Codex,
+            LifecycleEvent::TurnStart,
+            sid,
+            None,
+            None,
+            0,
+            Some(&report),
+        );
+        state.interject.append(sid, "queued", vec![], None);
+        // A zero hint records a cache miss without walking any real process.
+        let request = serde_json::json!({
+            "type": "agentEvent", "agent": "codex", "session_id": sid,
+            "event": "activity", "interject_poll": true, "hint_pid": 0,
+            "cwd": "/example/project", "tool": {"phase": "pre", "name": "Read"},
+            "observation": {"turnId": "first", "toolStarted": true}
+        });
+        let mut reader: super::Reader = Box::new(std::io::Cursor::new(format!("{request}\n")));
+        // Stop inside write_all on the very first frame. No timers or competing tasks.
+        let (response, server) = tokio::io::duplex(1);
+        let mut writer: super::Writer = Box::new(server);
+        let mut serving = Box::pin(super::control_loop(&mut reader, &mut writer, &state));
+        assert!(serving
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending());
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(!state.agents.has_cached_pid_lookup(sid, 0));
+        assert!(state.agents.snapshot()[0]["cwd"].is_null());
+
+        let mut response = tokio::io::BufReader::new(response);
+        let (_, frame) = tokio::join!(serving, read_msg(&mut response));
+        assert!(matches!(
+            frame.unwrap(),
+            Some(ServerMsg::InterjectDecision {
+                action: InterjectAction::Message, text, ..
+            }) if text == "queued"
+        ));
+        assert!(state.agents.has_cached_pid_lookup(sid, 0));
+        let snapshot = state.agents.snapshot();
+        assert_eq!(snapshot[0]["cwd"], "/example/project");
+        assert_eq!(snapshot[0]["currentTool"]["name"], "Read");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn late_codex_tool_poll_cannot_read_the_next_turns_interjection() {
         use crate::agents::{result::observation, LifecycleEvent};
         use crate::ipc::{read_msg, InterjectAction, ServerMsg};
@@ -7080,10 +7216,12 @@ mod tests {
         state
             .interject
             .append(sid, "new turn only", Vec::new(), Some("feishu"));
-        for (turn, tool, expected) in [
-            ("old", "Late", InterjectAction::None),
-            ("current", "Read", InterjectAction::Message),
-            ("current", "Grep", InterjectAction::Hold),
+        for (turn, tool, subagent, expected) in [
+            ("old", "Late", false, InterjectAction::None),
+            ("different", "Other", false, InterjectAction::None),
+            ("current", "Child", true, InterjectAction::None),
+            ("current", "Read", false, InterjectAction::Message),
+            ("current", "Grep", false, InterjectAction::Hold),
         ] {
             if expected == InterjectAction::Hold {
                 state.interject.composer_opened(sid);
@@ -7092,7 +7230,7 @@ mod tests {
                 "type": "agentEvent", "agent": "codex", "session_id": sid,
                 "event": "activity", "interject_poll": true,
                 "tool": {"phase": "pre", "name": tool},
-                "observation": {"turnId": turn, "toolStarted": true}
+                "observation": {"turnId": turn, "toolStarted": true, "subagent": subagent}
             });
             let mut reader: super::Reader = Box::new(std::io::Cursor::new(format!("{request}\n")));
             let (response, server) = tokio::io::duplex(4096);
@@ -7112,7 +7250,7 @@ mod tests {
             assert_eq!(action, expected);
             let delivered = expected == InterjectAction::Message;
             assert_eq!(text, if delivered { "new turn only" } else { "" });
-            let current = turn == "current";
+            let current = turn == "current" && !subagent;
             assert_eq!(state.interject.pending_count(sid), usize::from(!current));
             assert_eq!(
                 state.interject_receipt_trace.lock().unwrap().len(),

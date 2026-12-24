@@ -896,13 +896,18 @@ pub(crate) fn event_open_id(event: &Value) -> &str {
 
 /// 取聊天消息的纯文本内容（仅 `text` 类型有；其它类型返回空串）。用于判断是否斜线命令。
 pub(crate) fn message_text(event: &Value) -> String {
-    match parse_message(event) {
-        Some((t, _, content)) if t == "text" => content
-            .get("text")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
-        _ => String::new(),
+    parse_message_text(event).unwrap_or_default()
+}
+
+/// Preserve an explicitly empty text field for inbound commands and detection.
+pub(crate) fn parse_message_text(event: &Value) -> Option<String> {
+    let message = event.get("message")?;
+    if message.get("message_type")? != "text" {
+        return None;
+    }
+    match parse_message_content(message).get_mut("text")?.take() {
+        Value::String(text) => Some(text),
+        _ => None,
     }
 }
 
@@ -918,12 +923,15 @@ fn parse_message(event: &Value) -> Option<(String, String, Value)> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
+    Some((msg_type, message_id, parse_message_content(message)))
+}
+
+fn parse_message_content(message: &Value) -> Value {
     let content_str = message
         .get("content")
         .and_then(|v| v.as_str())
         .unwrap_or("{}");
-    let content: Value = serde_json::from_str(content_str).unwrap_or(Value::Null);
-    Some((msg_type, message_id, content))
+    serde_json::from_str(content_str).unwrap_or(Value::Null)
 }
 
 /// 下载图片消息并转为 `ImageAttachment`（raw base64 + media_type）。
@@ -978,6 +986,33 @@ pub(super) fn register_card(events: &RoutedFs, ctx: &QuestionCtx<'_>, card: &str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn message_text_preserves_empty_strings_and_defaults_invalid_content_for_routing() {
+        use serde_json::json;
+
+        let text = |content: &str| json!({"message_type": "text", "content": content});
+        for (message, expected) in [
+            (text(r#"{"text":"  /msg 7 a\nb "}"#), Some("  /msg 7 a\nb ")),
+            (text(r#"{"text":""}"#), Some("")),
+            (text("{"), None),
+            (text("{}"), None),
+            (text(r#"{"text":1}"#), None),
+            (json!({"message_type": "text"}), None),
+            (
+                json!({"message_type": "image", "content": r#"{"text":"/msg 7 a"}"#}),
+                None,
+            ),
+        ] {
+            let event = json!({"message": message});
+            assert_eq!(parse_message_text(&event).as_deref(), expected, "{event}");
+            assert_eq!(
+                message_text(&event),
+                expected.unwrap_or_default(),
+                "{event}"
+            );
+        }
+    }
 
     #[test]
     fn feishu_ask_baseline() {

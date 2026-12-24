@@ -285,7 +285,7 @@ pub(super) fn extract_feishu(ev: &serde_json::Value) -> Option<Inbound> {
     if message.get("chat_type").and_then(|v| v.as_str()) != Some("p2p") {
         return None;
     }
-    let text = fs_text_and_sender(ev).map(|(_, t)| t);
+    let text = crate::channels::feishu::parse_message_text(ev);
     Some(Inbound {
         sender: open_id,
         text,
@@ -475,7 +475,10 @@ pub(super) async fn handle_msg_cmd(
     _event: &serde_json::Value,
 ) {
     let _request = if sel.is_some() && content.is_some() {
-        state.begin_feishu_request(channel_id)
+        let Ok(request) = state.begin_feishu_request(channel_id) else {
+            return;
+        };
+        request
     } else {
         None
     };
@@ -706,7 +709,9 @@ fn deliver_explicit_msg(
     lang: Lang,
 ) -> Result<(String, Option<QueuedReceipt>), String> {
     // Delivery can outlive the command's immediate acknowledgement.
-    let receipt = state.begin_feishu_request(channel_id);
+    let receipt = state
+        .begin_feishu_request(channel_id)
+        .map_err(|_| super::agent_control::message_refusal("nativeUnavailable", lang))?;
     deliver_msg_with_receipt(state, channel_id, session_id, content, lang, receipt)
 }
 
@@ -892,7 +897,7 @@ fn read_receipts(
     // moment the hook hands it off until Feishu responds or the task is dropped.
     let feishu = channels
         .iter()
-        .find_map(|ch| state.begin_feishu_request(ch));
+        .find_map(|ch| state.begin_feishu_request(ch).transpose());
     let state = state.clone();
     let session_id = session_id.to_string();
     async move {
@@ -906,7 +911,7 @@ fn read_receipts(
         let config = state.config_snapshot();
         let separate = feishu.is_some();
         let read = async {
-            if let Some(_request) = feishu {
+            if let Some(Ok(_request)) = feishu {
                 wait_for_queued(&mut pending).await;
                 let _ = send("feishu", &config, &text).await;
             }
@@ -940,6 +945,126 @@ fn receipt_ready(send: std::pin::Pin<&mut impl std::future::Future<Output = ()>>
     use std::task::{Context, Waker};
     send.poll(&mut Context::from_waker(Waker::noop()))
         .is_ready()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn idle_exit_rejects_feishu_commands_before_their_first_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    state.active.store(0, Ordering::SeqCst);
+    {
+        let mut config = state.config.lock().unwrap();
+        config.channels.auto_activation = false;
+        let bot = &mut config.channels.feishu;
+        bot.enabled = true;
+        bot.base_url = "http://127.0.0.1:0".into();
+        bot.app_id = "idle-exit".into();
+        bot.app_secret = "test".into();
+        bot.open_id = "owner".into();
+    }
+    // A missing ID would require a refusal reply without creating a claim on disk.
+    let event = serde_json::json!({
+        "sender": {"sender_id": {"open_id": "owner"}},
+        "message": {"chat_type": "p2p", "message_type": "text"}
+    });
+    assert!(begin_idle_exit(&state, Duration::ZERO));
+    // No executor or I/O driver: all three handlers must return on their first poll.
+    for command in ["/status", "/status 7", "/msg 7 hello"] {
+        let mut request = Box::pin(handle_inbound(&state, "feishu", Some(command), &event));
+        assert!(receipt_ready(request.as_mut()), "{command}");
+        assert_eq!(state.active.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn idle_exit_skips_only_feishu_in_a_mixed_read_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    state.active.store(0, Ordering::SeqCst);
+    assert!(begin_idle_exit(&state, Duration::ZERO));
+
+    // A skipped Feishu notification must not wait on its outstanding queue receipt.
+    let (_outstanding, pending) = tokio::sync::watch::channel(());
+    let sent = Mutex::new(Vec::new());
+    let mut reads = Box::pin(read_receipts(
+        &state,
+        "session",
+        vec!["slack".into(), "feishu".into(), "telegram".into()],
+        vec![pending],
+        async |ch: &str, _: &AppConfig, _: &str| {
+            sent.lock().unwrap().push(ch.to_owned());
+            Ok(())
+        },
+    ));
+    assert!(receipt_ready(reads.as_mut()));
+    assert_eq!(*sent.lock().unwrap(), ["slack", "telegram"]);
+    assert_eq!(state.active.load(Ordering::SeqCst), 0);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn a_held_hook_cannot_consume_later_feishu_messages() {
+    use crate::agents::interject::{PollOutcome, WaitOutcome};
+    use crate::agents::{result::observation, LifecycleEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let sid = "test/held-hook";
+    let kind = AgentKind::Codex;
+    let apply = |event, id: &str| {
+        let report = observation(kind, event, Some(&serde_json::json!({"turn_id": id})));
+        assert!(
+            state
+                .agents
+                .apply_observed(kind, event, sid, None, None, 0, Some(&report))
+                .accepted
+        );
+    };
+    let poll = |id: &str| {
+        let report = observation(
+            kind,
+            LifecycleEvent::Activity,
+            Some(&serde_json::json!({"turn_id": id})),
+        );
+        state.agents.with_codex_poll(sid, &report, |turn, _| {
+            take_with_receipts(&state, sid, || state.interject.poll_for_turn(sid, turn))
+        })
+    };
+
+    apply(LifecycleEvent::TurnStart, "first");
+    state.interject.composer_opened(sid);
+    let Some((PollOutcome::Hold(mut old), _)) = poll("first") else {
+        panic!("first hook should wait for the composer");
+    };
+    apply(LifecycleEvent::TurnEnd, "first");
+    apply(LifecycleEvent::TurnStart, "second");
+    let send = |body| {
+        deliver_explicit_msg(&state, "feishu", sid, body, Lang::En)
+            .unwrap()
+            .1
+    };
+    let _first = send("one").expect("first pending receipt");
+    let _second = send("two").expect("second pending receipt");
+    assert!(matches!(old.try_recv(), Ok(WaitOutcome::Release)));
+    assert!(poll("first").is_none());
+    let Some((
+        PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        },
+        pending,
+    )) = poll("second")
+    else {
+        panic!("the current hook must receive both messages");
+    };
+    assert_eq!(delivery.text, "one\n\ntwo");
+    assert_eq!(receipt_channels, ["feishu"]);
+    assert_eq!(pending.len(), 2);
+    assert_eq!(state.interject.pending_count(sid), 0);
+    state.interject.composer_closed(sid);
+    assert!(matches!(poll("second"), Some((PollOutcome::None, _))));
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -2160,7 +2285,9 @@ pub(super) async fn handle_inbound(
             }
         }
         Parsed::Command(Command::Status(sel)) => {
-            let _request = state.begin_feishu_request(channel_id);
+            let Ok(_request) = state.begin_feishu_request(channel_id) else {
+                return;
+            };
             // 状态查询是独立功能：始终响应。仅当开关开、且本次因 /status 切了活跃槽时附激活回执。
             let (switched, n) = if auto {
                 set_active_channel(state, channel_id).await
@@ -3294,19 +3421,9 @@ pub(super) fn fs_text_and_sender(event: &serde_json::Value) -> Option<(String, S
         .get("sender")
         .and_then(|s| s.get("sender_id"))
         .and_then(|i| i.get("open_id"))
-        .and_then(|v| v.as_str())?
-        .to_string();
-    let message = event.get("message")?;
-    if message.get("message_type").and_then(|v| v.as_str()) != Some("text") {
-        return None;
-    }
-    let content_str = message
-        .get("content")
-        .and_then(|v| v.as_str())
-        .unwrap_or("{}");
-    let content: serde_json::Value = serde_json::from_str(content_str).ok()?;
-    let text = content.get("text").and_then(|v| v.as_str())?.to_string();
-    Some((open_id, text))
+        .and_then(|v| v.as_str())?;
+    let text = crate::channels::feishu::parse_message_text(event)?;
+    Some((open_id.to_string(), text))
 }
 
 #[cfg(test)]

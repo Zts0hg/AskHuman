@@ -466,7 +466,7 @@ fn state_inheriting(inherited: Arc<Inherited>) -> Arc<ServerState> {
         restart_hold: Default::default(),
         started_at: 0,
         active: AtomicUsize::new(1),
-        last_active: Mutex::new(Instant::now()),
+        idle: Mutex::new(IdleTimer::new()),
         shutdown: Default::default(),
         drain_watch_started: AtomicBool::new(false),
         force_stop: AtomicBool::new(false),

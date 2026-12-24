@@ -14,7 +14,9 @@
 #[cfg(target_os = "macos")]
 use super::codex_cli::ThreadState;
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+#[cfg(target_os = "macos")]
+use std::sync::Arc;
+use std::sync::{Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -204,6 +206,17 @@ struct CodexChecks {
     latest: Option<(u64, ThreadState)>,
 }
 
+// Only the registry owns these lifetimes. A suspended tool can wait for
+// input through later polls of the same turn, but its delayed metadata must
+// not replace a newer tool display.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct CodexPolls {
+    turn_id: Option<String>,
+    turn: Arc<()>,
+    display: Arc<()>,
+}
+
 #[derive(Default)]
 struct Inner {
     /// 活动记录（工作中 / 空闲），按 session_id 索引（保持插入顺序用 Vec 即可，量小）。
@@ -227,9 +240,84 @@ struct Inner {
     // Feishu inspection must not rewrite or persist the ordinary session record.
     #[cfg(target_os = "macos")]
     closed_codex_turns: HashMap<String, VecDeque<String>>,
+    #[cfg(target_os = "macos")]
+    codex_polls: HashMap<String, CodexPolls>,
 }
 
 impl Inner {
+    #[cfg(target_os = "macos")]
+    fn end_codex_polls(&mut self, sid: &str) {
+        if let Some(id) = self.codex_polls.remove(sid).and_then(|p| p.turn_id) {
+            remember_closed_turn(
+                self.closed_codex_turns.entry(sid.to_owned()).or_default(),
+                &id,
+            );
+        }
+    }
+
+    fn record(&self, kind: AgentKind, session_id: &str) -> Option<&AgentRecord> {
+        self.active
+            .iter()
+            .chain(self.ended.iter())
+            .find(|r| r.kind == kind && r.session_id == session_id)
+    }
+
+    // The first tool may have answered the client before its registration
+    // has finished. Its identity is already authoritative for end events.
+    fn active_turn(&self, kind: AgentKind, sid: &str) -> Option<&str> {
+        #[cfg(target_os = "macos")]
+        if kind == AgentKind::Codex {
+            if let Some(id) = self.codex_polls.get(sid).and_then(|p| p.turn_id.as_deref()) {
+                return Some(id);
+            }
+        }
+        self.record(kind, sid)
+            .and_then(|r| r.active_turn_id.as_deref())
+    }
+
+    /// A tool can be the first report of a turn. Check the same evidence
+    /// when taking a queued message and when applying the event later.
+    fn accepts_work(
+        &self,
+        kind: AgentKind,
+        event: LifecycleEvent,
+        session_id: &str,
+        observation: &Observation,
+    ) -> bool {
+        if session_id.is_empty() || observation.subagent {
+            return false;
+        }
+        let existing = self.record(kind, session_id);
+        if let Some(id) = &observation.turn_id {
+            #[cfg(target_os = "macos")]
+            if kind == AgentKind::Codex
+                && self
+                    .closed_codex_turns
+                    .get(session_id)
+                    .is_some_and(|ids| ids.contains(id))
+            {
+                return false;
+            }
+            if existing.is_some_and(|record| record.closed_turn_ids.contains(id)) {
+                return false;
+            }
+        }
+        let active = existing.and_then(|record| record.active_turn_id.as_deref());
+        match effective_turn_id(kind, event, observation) {
+            Some(id) if event == LifecycleEvent::TurnStart => active != Some(id),
+            Some(id) => self
+                .active_turn(kind, session_id)
+                .is_none_or(|current| current == id),
+            // Anonymous or non-authoritative post-tool events can only sustain work.
+            None => {
+                event != LifecycleEvent::Activity
+                    || !observation.tool_finished
+                    || active.is_some()
+                    || existing.is_some_and(|record| record.state == AgentState::Working)
+            }
+        }
+    }
+
     /// 分配一个稳定编号（从 1 起、单调、不复用）。
     fn alloc_seq(&mut self, kind: AgentKind, session_id: &str) -> u64 {
         #[cfg(target_os = "macos")]
@@ -307,6 +395,19 @@ fn clear_turn_display(rec: &mut AgentRecord) {
     rec.current_tool = None;
     rec.turn_steps = 0;
     rec.turn_started_at = None;
+}
+
+/// Cursor Molten tool hooks supply a root session or retry ID, not the
+/// generation ID from beforeSubmitPrompt / stop. Only check it for closure.
+fn effective_turn_id(
+    kind: AgentKind,
+    event: LifecycleEvent,
+    observation: &Observation,
+) -> Option<&str> {
+    observation
+        .turn_id
+        .as_deref()
+        .filter(|_| !(kind == AgentKind::Cursor && event == LifecycleEvent::Activity))
 }
 
 /// Whether `kind` supplies authoritative native turn IDs on `TurnStart` and `TurnEnd`.
@@ -587,6 +688,14 @@ impl AgentRegistry {
         cache.retain(|(sid, _), _| sid != session_id);
     }
 
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn has_cached_pid_lookup(&self, session_id: &str, hint: u32) -> bool {
+        self.pid_cache
+            .lock()
+            .unwrap()
+            .contains_key(&(session_id.to_owned(), hint))
+    }
+
     /// The sessions this registry lists, running or idle and the few that ended last ([`MAX_ENDED`]): the sessions the
     /// Agents list of a phone or of the console shows. Cheap (no title is read), for a caller that asks every few
     /// hundred milliseconds.
@@ -665,17 +774,29 @@ impl AgentRegistry {
         ts: u64,
         observation: Option<&Observation>,
     ) -> AppliedObservation {
+        self.apply_observed_after_poll(kind, event, session_id, pid, cwd, ts, observation, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_observed_after_poll(
+        &self,
+        kind: AgentKind,
+        event: LifecycleEvent,
+        session_id: &str,
+        pid: Option<u32>,
+        cwd: Option<String>,
+        ts: u64,
+        observation: Option<&Observation>,
+        display: Option<&Weak<()>>,
+    ) -> AppliedObservation {
         if session_id.is_empty() {
             return AppliedObservation::default();
         }
         let now = if ts == 0 { now_secs() } else { ts };
         let mut inner = self.inner.lock().unwrap();
-
-        // Cursor Molten tool hooks emit `rootSessionId` (when hooks run in the daemon) or a
-        // per-retry `requestId` as `generation_id`, neither of which equals the turn ID emitted by
-        // `beforeSubmitPrompt` / `stop`. Treat it only as a weak hint for rejecting closed turns.
-        let authoritative_turn_id =
-            !(kind == AgentKind::Cursor && event == LifecycleEvent::Activity);
+        if display.is_some_and(|ticket| ticket.strong_count() == 0) {
+            return AppliedObservation::default();
+        }
 
         if let Some(observation) = observation {
             if observation.subagent {
@@ -730,61 +851,30 @@ impl AgentRegistry {
                     }
                 }
             }
-            let effective_turn_id = authoritative_turn_id
-                .then_some(())
-                .and(observation.turn_id.as_deref());
-            #[cfg(target_os = "macos")]
-            if kind == AgentKind::Codex
-                && matches!(event, LifecycleEvent::TurnStart | LifecycleEvent::Activity)
-                && observation.turn_id.as_ref().is_some_and(|id| {
-                    inner
-                        .closed_codex_turns
-                        .get(session_id)
-                        .is_some_and(|ids| ids.contains(id))
-                })
-            {
-                return AppliedObservation::default();
-            }
-            let existing = inner
-                .active
-                .iter()
-                .chain(inner.ended.iter())
-                .find(|r| r.kind == kind && r.session_id == session_id);
-
-            // An anonymous or non-authoritative post-tool event can only sustain an open turn or
-            // an already-working round; it must never create a session or revive a finished one.
-            if event == LifecycleEvent::Activity
-                && observation.tool_finished
-                && effective_turn_id.is_none()
-                && existing.is_none_or(|record| {
-                    record.active_turn_id.is_none() && record.state != AgentState::Working
-                })
-            {
-                return AppliedObservation::default();
-            }
-
-            if let Some(record) = existing {
-                if effective_turn_id.is_none()
-                    && record.active_turn_id.is_none()
-                    && record.last_turn_result.is_some()
-                    && event == LifecycleEvent::TurnEnd
-                    && observation.result.as_ref().is_none_or(|new| {
-                        !new.outcome
-                            .supersedes(record.last_turn_result.as_ref().unwrap().outcome)
-                    })
-                {
+            if matches!(event, LifecycleEvent::TurnStart | LifecycleEvent::Activity) {
+                if !inner.accepts_work(kind, event, session_id, observation) {
                     return AppliedObservation::default();
                 }
-                if let Some(raw_turn_id) = observation.turn_id.as_deref() {
-                    let closed = record.closed_turn_ids.iter().any(|id| id == raw_turn_id);
-                    if closed
-                        && matches!(event, LifecycleEvent::TurnStart | LifecycleEvent::Activity)
+            } else if event == LifecycleEvent::TurnEnd {
+                let active = inner.active_turn(kind, session_id);
+                if let Some(turn_id) = observation.turn_id.as_deref() {
+                    if active.is_some_and(|current| current != turn_id) {
+                        return AppliedObservation::default();
+                    }
+                }
+                if let Some(record) = inner.record(kind, session_id) {
+                    if observation.turn_id.is_none()
+                        && active.is_none()
+                        && record.last_turn_result.is_some()
+                        && observation.result.as_ref().is_none_or(|new| {
+                            !new.outcome
+                                .supersedes(record.last_turn_result.as_ref().unwrap().outcome)
+                        })
                     {
                         return AppliedObservation::default();
                     }
-                    if let Some(turn_id) = effective_turn_id {
-                        if event == LifecycleEvent::TurnEnd
-                            && record.active_turn_id.is_none()
+                    if let Some(turn_id) = observation.turn_id.as_deref() {
+                        if active.is_none()
                             && record
                                 .last_turn_result
                                 .as_ref()
@@ -795,23 +885,10 @@ impl AgentRegistry {
                             // its old ID has fallen outside the bounded terminal-before-start cache.
                             return AppliedObservation::default();
                         }
-                        if matches!(event, LifecycleEvent::Activity | LifecycleEvent::TurnEnd)
-                            && record
-                                .active_turn_id
-                                .as_deref()
-                                .is_some_and(|id| id != turn_id)
-                        {
-                            return AppliedObservation::default();
-                        }
-                        if event == LifecycleEvent::TurnStart
-                            && record.active_turn_id.as_deref() == Some(turn_id)
-                        {
-                            return AppliedObservation::default();
-                        }
-                        if event == LifecycleEvent::TurnEnd && closed {
+                        if record.closed_turn_ids.iter().any(|id| id == turn_id) {
                             // Reject duplicate closed terminals even after a newer round cleared
                             // `last_turn_result`; allow only a same-turn outcome upgrade while idle.
-                            let allow_upgrade = record.active_turn_id.is_none()
+                            let allow_upgrade = active.is_none()
                                 && record.state != AgentState::Working
                                 && record.last_turn_result.as_ref().is_some_and(|old| {
                                     old.turn_id.as_deref() == Some(turn_id)
@@ -956,14 +1033,18 @@ impl AgentRegistry {
         // report for the same identified turn cannot establish a new one either.
         #[cfg(target_os = "macos")]
         let same_turn_activity = event == LifecycleEvent::Activity
-            && observation.is_some_and(|report| match report.turn_id.as_deref() {
-                Some(id) => inner.active[idx].active_turn_id.as_deref() == Some(id),
-                None => report.tool_finished,
-            });
+            && (display.is_some()
+                || observation.is_some_and(|report| match report.turn_id.as_deref() {
+                    Some(id) => inner.active_turn(kind, session_id) == Some(id),
+                    None => report.tool_finished,
+                }));
         if let Some(observation) = observation {
-            let effective_turn_id = authoritative_turn_id
-                .then_some(())
-                .and(observation.turn_id.as_deref());
+            let effective_turn_id = effective_turn_id(kind, event, observation);
+            let ending_turn = if event == LifecycleEvent::TurnEnd && observation.turn_id.is_none() {
+                inner.active_turn(kind, session_id).map(str::to_owned)
+            } else {
+                None
+            };
             let record = &mut inner.active[idx];
             if event == LifecycleEvent::Activity && observation.tool_started {
                 changed |= record.pending_turn_result.take().is_some();
@@ -1018,11 +1099,8 @@ impl AgentRegistry {
                     result.id = uuid::Uuid::new_v4().to_string();
                     result.at = now.saturating_mul(1000);
                     if result.turn_id.is_none() {
-                        result.turn_id = observation
-                            .turn_id
-                            .clone()
-                            .or_else(|| record.active_turn_id.clone())
-                            .or_else(|| {
+                        result.turn_id =
+                            observation.turn_id.clone().or(ending_turn).or_else(|| {
                                 record
                                     .last_turn_result
                                     .as_ref()
@@ -1048,6 +1126,31 @@ impl AgentRegistry {
             && !same_turn_activity
         {
             inner.codex_checks.remove(session_id);
+        }
+        #[cfg(target_os = "macos")]
+        if kind == AgentKind::Codex {
+            match event {
+                LifecycleEvent::TurnEnd | LifecycleEvent::SessionEnd => {
+                    inner.end_codex_polls(session_id);
+                }
+                LifecycleEvent::TurnStart => {
+                    let current = inner.active[idx].active_turn_id.as_ref();
+                    if current.is_none()
+                        || inner
+                            .codex_polls
+                            .get(session_id)
+                            .is_some_and(|p| p.turn_id.as_ref() != current)
+                    {
+                        inner.end_codex_polls(session_id);
+                    }
+                }
+                LifecycleEvent::Activity if observation.is_some_and(|o| o.tool_finished) => {
+                    if let Some(polls) = inner.codex_polls.get_mut(session_id) {
+                        polls.display = Arc::new(());
+                    }
+                }
+                _ => {}
+            }
         }
         match event {
             LifecycleEvent::SessionStart => { /* 已确保登记，保持 Idle */ }
@@ -1139,6 +1242,7 @@ impl AgentRegistry {
             inner.evicted_codex_cli.remove(session_id);
             inner.codex_checks.remove(session_id);
             inner.closed_codex_turns.remove(session_id);
+            inner.codex_polls.remove(session_id);
         }
         let before = inner.active.len() + inner.ended.len();
         inner
@@ -1254,6 +1358,7 @@ impl AgentRegistry {
     /// PreToolUse 实时上报：置「当前工具」。命中已存在的同家族 session（daemon 已先 `apply_event` 登记）；
     /// 顺带置工作中 + 刷新活动 + 补 pid。**不落盘、不广播**（current_tool 仅内存 + snapshot，IM `/status`
     /// 拉取时现取；避免每次工具调用都持久化/广播）。找不到记录则 no-op。
+    #[cfg(test)]
     pub fn set_current_tool(
         &self,
         kind: AgentKind,
@@ -1262,11 +1367,26 @@ impl AgentRegistry {
         name: String,
         object: Option<String>,
     ) {
+        self.set_current_tool_after_poll(kind, session_id, pid, name, object, None);
+    }
+
+    pub(crate) fn set_current_tool_after_poll(
+        &self,
+        kind: AgentKind,
+        session_id: &str,
+        pid: Option<u32>,
+        name: String,
+        object: Option<String>,
+        display: Option<&Weak<()>>,
+    ) {
         if session_id.is_empty() {
             return;
         }
         let now = now_secs();
         let mut inner = self.inner.lock().unwrap();
+        if display.is_some_and(|ticket| ticket.strong_count() == 0) {
+            return;
+        }
         // The lifecycle event already advanced work identity before this display update.
         if let Some(r) = inner
             .active
@@ -2376,6 +2496,9 @@ impl AgentRegistry {
             }
         }
         checks.latest = Some((check, state));
+        if matches!(state, ThreadState::Idle | ThreadState::Unloaded) {
+            inner.end_codex_polls(sid);
+        }
         if let Some(id) = finished {
             remember_closed_turn(
                 inner.closed_codex_turns.entry(sid.to_owned()).or_default(),
@@ -2411,24 +2534,36 @@ impl AgentRegistry {
     /// A delayed tool poll must not consume a different turn's interjections.
     /// Take from the in-memory queue here and answer the hook after unlocking.
     #[cfg(target_os = "macos")]
-    pub(crate) fn with_codex_turn<T>(
+    pub(crate) fn with_codex_poll<T>(
         &self,
         sid: &str,
-        turn: &str,
-        take: impl FnOnce() -> T,
+        observation: &Observation,
+        take: impl FnOnce(Weak<()>, Weak<()>) -> T,
     ) -> Option<T> {
-        let inner = self.inner.lock().unwrap();
-        let current = inner.active.iter().any(|record| {
-            record.kind == AgentKind::Codex
-                && record.session_id == sid
-                && record.state == AgentState::Working
-                && record.active_turn_id.as_deref() == Some(turn)
-        });
-        let closed = inner
-            .closed_codex_turns
-            .get(sid)
-            .is_some_and(|ids| ids.iter().any(|id| id == turn));
-        (current && !closed).then(take)
+        let mut inner = self.inner.lock().unwrap();
+        if !inner.accepts_work(AgentKind::Codex, LifecycleEvent::Activity, sid, observation) {
+            return None;
+        }
+        let current = inner.active_turn(AgentKind::Codex, sid);
+        let turn_id = observation
+            .turn_id
+            .as_deref()
+            .or(current)
+            .map(str::to_owned);
+        // A status read begun before this turn cannot close its waiting hook.
+        // Another poll on the same turn must leave newer checks intact.
+        if current.is_none() && (turn_id.is_some() || !inner.codex_polls.contains_key(sid)) {
+            inner.codex_checks.remove(sid);
+        }
+        let polls = inner.codex_polls.entry(sid.to_owned()).or_default();
+        if turn_id.is_some() {
+            polls.turn_id = turn_id;
+        }
+        polls.display = Arc::new(());
+        Some(take(
+            Arc::downgrade(&polls.turn),
+            Arc::downgrade(&polls.display),
+        ))
     }
 
     /// A concurrent operation can supersede a result before display or submission.
@@ -2665,6 +2800,10 @@ fn trim_ended(inner: &mut Inner, now_ms: u64) {
 }
 
 fn push_ended(inner: &mut Inner, rec: AgentRecord) {
+    #[cfg(target_os = "macos")]
+    if rec.kind == AgentKind::Codex {
+        inner.codex_polls.remove(&rec.session_id);
+    }
     inner.ended.push_back(rec);
     trim_ended(inner, now_secs().saturating_mul(1000));
 }
@@ -3101,6 +3240,204 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn ending_before_the_first_tool_report_cannot_reopen_work() {
+        for event in [LifecycleEvent::TurnEnd, LifecycleEvent::SessionEnd] {
+            let r = reg();
+            let kind = AgentKind::Codex;
+            let sid = "first-poll";
+            let mut report = observed("first", None);
+            report.tool_started = true;
+            r.upsert_working(kind, sid, None, None);
+            let (turn, update) = r.with_codex_poll(sid, &report, |t, u| (t, u)).unwrap();
+            r.apply_event(kind, event, sid, None, None, 0);
+            assert_eq!(turn.strong_count(), 0);
+            assert!(
+                !r.apply_observed_after_poll(
+                    kind,
+                    LifecycleEvent::Activity,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    Some(&report),
+                    Some(&update)
+                )
+                .accepted
+            );
+            assert!(r.with_codex_poll(sid, &report, |_, _| ()).is_none());
+            assert_eq!(r.working_count(), 0);
+            assert!(
+                r.apply_observed(
+                    kind,
+                    LifecycleEvent::TurnStart,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    Some(&observed("next", None))
+                )
+                .accepted
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn turn_end_can_identify_an_in_flight_first_tool_after_a_previous_result() {
+        use super::super::result::TurnOutcome;
+
+        let r = reg();
+        let kind = AgentKind::Codex;
+        let sid = "first-after-idle";
+        let finish = |id| {
+            r.apply_observed(
+                kind,
+                LifecycleEvent::TurnEnd,
+                sid,
+                None,
+                None,
+                0,
+                Some(&observed(id, Some(TurnOutcome::Completed))),
+            )
+            .accepted
+        };
+        assert!(finish("previous"));
+        let (turn, display) = r
+            .with_codex_poll(sid, &observed("current", None), |t, d| (t, d))
+            .unwrap();
+        assert!(!finish("different"));
+        assert!(finish("current"));
+        assert_eq!(turn.strong_count(), 0);
+        assert_eq!(display.strong_count(), 0);
+        assert!(r
+            .with_codex_poll(sid, &observed("current", None), |_, _| ())
+            .is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_tool_turn_invalidates_an_older_check_before_its_first_reply() {
+        let r = reg();
+        let kind = AgentKind::Codex;
+        let sid = "first-after-check";
+        r.upsert_working(kind, sid, None, None);
+        let old = r.begin_codex_check(sid).unwrap();
+        let report = observed("current", None);
+        let (turn, _) = r.with_codex_poll(sid, &report, |t, d| (t, d)).unwrap();
+        assert!(!r.record_codex_check(sid, old, ThreadState::Idle, Some("previous")));
+        assert_ne!(turn.strong_count(), 0);
+        let current = r.begin_codex_check(sid).unwrap();
+        assert!(r.with_codex_poll(sid, &report, |_, _| ()).is_some());
+        assert!(r.record_codex_check(sid, current, ThreadState::Idle, Some("current")));
+        assert_eq!(turn.strong_count(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn anonymous_completion_uses_the_first_tool_instead_of_the_previous_result() {
+        use super::super::result::TurnOutcome;
+        let r = reg();
+        let kind = AgentKind::Codex;
+        let sid = "completion-after-poll";
+        let finish = |report| {
+            assert!(
+                r.apply_observed(
+                    kind,
+                    LifecycleEvent::TurnEnd,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    Some(&report)
+                )
+                .accepted
+            );
+        };
+        finish(observed("previous", Some(TurnOutcome::Completed)));
+        r.with_codex_poll(sid, &observed("new", None), |_, _| ())
+            .unwrap();
+        let mut end = observed("new", Some(TurnOutcome::Completed));
+        end.turn_id = None;
+        end.result.as_mut().unwrap().turn_id = None;
+        finish(end);
+        let inner = r.inner.lock().unwrap();
+        let result = inner
+            .record(kind, sid)
+            .unwrap()
+            .last_turn_result
+            .as_ref()
+            .unwrap();
+        assert_eq!(result.turn_id.as_deref(), Some("new"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_anonymous_tool_updates_check_order_once_at_admission() {
+        let r = reg();
+        let kind = AgentKind::Codex;
+        let sid = "anonymous-tool";
+        r.upsert_working(kind, sid, None, None);
+        let before = r.begin_codex_check(sid).unwrap();
+        let report = Observation {
+            tool_started: true,
+            ..Observation::default()
+        };
+        let display = r.with_codex_poll(sid, &report, |_, d| d).unwrap();
+        assert!(!r.record_codex_check(sid, before, ThreadState::Idle, Some("previous")));
+        let after = r.begin_codex_check(sid).unwrap();
+        assert!(
+            r.apply_observed_after_poll(
+                kind,
+                LifecycleEvent::Activity,
+                sid,
+                None,
+                None,
+                0,
+                Some(&report),
+                Some(&display)
+            )
+            .accepted
+        );
+        assert!(r.record_codex_check(sid, after, ThreadState::Idle, Some("current")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_codex_tool_can_supply_the_first_turn_id_before_metadata_is_known() {
+        let r = reg();
+        let kind = AgentKind::Codex;
+        let mut report = observed("first", None);
+        report.tool_started = true;
+        for sid in ["new", "anonymous"] {
+            if sid == "anonymous" {
+                r.upsert_working(kind, sid, None, None);
+            }
+            let taken = r.with_codex_poll(sid, &report, |_, _| {
+                assert!(
+                    r.inner.try_lock().is_err(),
+                    "turn can change before dequeue"
+                );
+            });
+            assert!(taken.is_some());
+            assert!(
+                r.apply_observed(
+                    kind,
+                    LifecycleEvent::Activity,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    Some(&report)
+                )
+                .accepted
+            );
+            r.apply_event(kind, LifecycleEvent::SessionEnd, sid, None, None, 0);
+            assert!(r.with_codex_poll(sid, &report, |_, _| ()).is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn session_end_does_not_let_late_work_reopen_the_closed_turn() {
         for event in [LifecycleEvent::TurnStart, LifecycleEvent::Activity] {
             let r = reg();
@@ -3134,6 +3471,9 @@ mod tests {
             }
             assert!(!r.knows_session(AgentKind::Codex, sid));
             assert!(!start(event, "prior").accepted);
+            assert!(r
+                .with_codex_poll(sid, &observed("prior", None), |_, _| ())
+                .is_none());
             assert!(r.with_codex_work(sid, || ()).is_err());
             assert!(start(LifecycleEvent::TurnStart, "new").accepted);
             assert!(r.with_codex_work(sid, || ()).is_ok());
@@ -3167,11 +3507,12 @@ mod tests {
         assert!(apply(LifecycleEvent::TurnStart, "new").accepted);
         assert!(!apply(LifecycleEvent::Activity, "previous").accepted);
         assert!(r.with_codex_work(sid, || ()).is_ok());
-        assert!(r.with_codex_turn(sid, "previous", || ()).is_none());
-        assert_eq!(r.with_codex_turn(sid, "new", || 1), Some(1));
+        let poll = |id| r.with_codex_poll(sid, &observed(id, None), |_, _| 1);
+        assert!(poll("previous").is_none());
+        assert_eq!(poll("new"), Some(1));
         assert!(apply(LifecycleEvent::TurnEnd, "new").accepted);
         assert!(!apply(LifecycleEvent::Activity, "new").accepted);
-        assert!(r.with_codex_turn(sid, "new", || ()).is_none());
+        assert!(poll("new").is_none());
     }
 
     #[cfg(target_os = "macos")]
