@@ -1709,6 +1709,27 @@ impl AgentRegistry {
         inner.active.iter().map(|r| r.session_id.clone()).collect()
     }
 
+    /// A PID-less CLI can age out while its loaded thread is still reachable.
+    /// Preserve unread numbered text for that registration across history eviction.
+    /// An explicit session end continues to clear its queue.
+    pub(crate) fn prune_interjections(&self, store: &super::interject::InterjectStore) -> bool {
+        let inner = self.inner.lock().unwrap();
+        store.retain_sessions(|sid, _unread| {
+            if inner.active.iter().any(|r| r.session_id == sid) {
+                return true;
+            }
+            #[cfg(target_os = "macos")]
+            if _unread {
+                return inner.evicted_codex_cli.contains_key(sid)
+                    || inner
+                        .ended
+                        .iter()
+                        .any(|r| r.session_id == sid && RetiredCodexCli::candidate(r).is_some());
+            }
+            false
+        })
+    }
+
     /// Session ids the registry tracked and saw end (it keeps the recent ones). A session that is
     /// active again under the same id is not over, and one the registry never tracked is not here:
     /// callers that act on "ended" must not mistake "unknown" for it.
@@ -4427,7 +4448,11 @@ mod tests {
         r.inner.lock().unwrap().active[0].title = Some("Example".into());
         assert!(r.retired_codex_cli().is_empty());
         let before_expiry = r.begin_codex_check(sid).unwrap();
+        let store = crate::agents::interject::InterjectStore::new();
+        store.append_feishu(sid, "earlier", "owner");
         assert!(r.ttl_sweep());
+        assert!(!r.prune_interjections(&store));
+        assert_eq!(store.full_text(sid), "earlier");
         assert!(r.record_codex_check(sid, before_expiry, ThreadState::Idle, None));
         let candidates = r.retired_codex_cli();
         assert_eq!(candidates.len(), 1);
@@ -4451,6 +4476,8 @@ mod tests {
         }
         assert!(!r.knows_session(AgentKind::Codex, sid));
         assert_eq!(r.retired_codex_cli(), candidates);
+        assert!(!r.prune_interjections(&store));
+        assert_eq!(store.full_text(sid), "earlier");
         assert_eq!(
             r.codex_check_state(sid, before_expiry),
             Some(ThreadState::Idle)

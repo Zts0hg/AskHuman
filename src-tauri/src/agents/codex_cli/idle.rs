@@ -300,6 +300,7 @@ pub(crate) async fn submit_idle<C: Copy>(
     body: &str,
     begin: impl FnOnce() -> C,
     mut observe: impl FnMut(C, ThreadState, Option<&str>) -> Result<(), SubmitOutcome>,
+    prepare: impl FnOnce(C, &str) -> Result<String, SubmitOutcome>,
 ) -> Result<Confirmation, SubmitOutcome> {
     if sid.trim().is_empty() || body.trim().is_empty() {
         return Err(SubmitOutcome::Rejected);
@@ -314,16 +315,17 @@ pub(crate) async fn submit_idle<C: Copy>(
     };
     let (mut server, _) = profiles.0.swap_remove(index);
     drop(profiles);
-    let input_id = uuid::Uuid::new_v4().to_string();
-    let params = json!({
-        "threadId":sid, "clientUserMessageId":input_id,
-        "input":[{"type":"text","text":body,"text_elements":[]}],
-    });
     let check = begin();
     let previous = preflight(&mut server, sid, |status, finished| {
         observe(check, status, finished)
     })
     .await?;
+    let body = prepare(check, body)?;
+    let input_id = uuid::Uuid::new_v4().to_string();
+    let params = json!({
+        "threadId":sid, "clientUserMessageId":input_id,
+        "input":[{"type":"text","text":body,"text_elements":[]}],
+    });
     let Ok(response) = server.exchange("turn/start", params).await else {
         return Err(SubmitOutcome::Unknown);
     };

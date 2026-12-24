@@ -1065,6 +1065,8 @@ const SELECT_PICKER_TTL_SECS: u64 = 1800;
 #[derive(Default)]
 struct InboundRegistry {
     inner: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    /// A replacement listener can start while its predecessor is still handling a command.
+    feishu_numbered: tokio::sync::Mutex<()>,
 }
 
 impl InboundRegistry {
@@ -1717,9 +1719,7 @@ async fn serve(
                 }
                 // 插话队列兜底清理（spec agent-interject D2/D8）：不再活动的会话（漏 session-end /
                 // 进程死亡 / pid 轮换 / daemon 停机期间结束）清空其待送达条目、放行等待者。
-                let ij_changed = state
-                    .interject
-                    .retain_sessions(&state.agents.active_session_ids());
+                let ij_changed = state.agents.prune_interjections(&state.interject);
                 if ij_changed {
                     state.interject.persist();
                 }
@@ -2077,10 +2077,10 @@ impl SessionInterjections {
 }
 
 impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections {
-    fn snapshot(&self) -> Vec<(String, crate::models::Interjection)> {
+    fn snapshot(&self, owner: std::sync::Weak<()>) -> Vec<(String, crate::models::Interjection)> {
         self.state
             .upgrade()
-            .map(|state| state.interject.snapshot(&self.session_id))
+            .map(|state| state.interject.snapshot_for_answer(&self.session_id, owner))
             .unwrap_or_default()
     }
 
@@ -2101,7 +2101,7 @@ impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections
 fn interjections_consumed(
     state: &Arc<ServerState>,
     session_id: &str,
-    receipts: Vec<String>,
+    receipts: crate::agents::interject::ReadReceipts,
     pending: PendingReceipts,
 ) {
     state.interject.persist();
@@ -2172,11 +2172,16 @@ async fn answer_interject_batch(
                 broadcast_agents_state(state);
                 return Some(Control::Closed);
             }
-            interjections_consumed(state, session_id, receipt_channels, pending);
+            interjections_consumed(
+                state,
+                session_id,
+                delivery.read_receipts(receipt_channels),
+                pending,
+            );
             None
         }
         PollOutcome::Hold(rx) => {
-            let _ = ipc::write_msg(
+            if ipc::write_msg(
                 w,
                 &ServerMsg::InterjectDecision {
                     control: None,
@@ -2186,7 +2191,12 @@ async fn answer_interject_batch(
                     interjections: Vec::new(),
                 },
             )
-            .await;
+            .await
+            .is_err()
+            {
+                close_interject_hold(state, session_id, rx);
+                return Some(Control::Closed);
+            }
             Some(Control::InterjectHold {
                 session_id: session_id.to_string(),
                 rx,
@@ -7470,6 +7480,73 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_accepted_answer_and_a_woken_hook_cannot_both_deliver_feishu_text() {
+        use crate::agents::interject::{PollOutcome, WaitOutcome};
+        for whats_next in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = super::test_state(dir.path());
+            let mut task = interject_task(whats_next);
+            task.agent_kind = Some("codex".into());
+            let context = interject_recovery(dir.path(), &task);
+            let (coordinator, mut answer) = interject_coordinator(&state, &task, Some(context));
+            let queue = &state.interject;
+            let active = Arc::new(());
+            queue.composer_opened("session");
+            let PollOutcome::Hold(mut hook) =
+                queue.poll_for_turn("session", Arc::downgrade(&active))
+            else {
+                panic!("expected a held hook");
+            };
+            let (_, acknowledgment) = queue.append_feishu("session", "queued text", "owner");
+            assert!(coordinator.try_submit(interject_answer()));
+
+            // On this current-thread runtime, finish cannot run until the first await.
+            let WaitOutcome::Feishu { id, turn, written } = hook.try_recv().unwrap() else {
+                panic!("expected the hook to wake");
+            };
+            assert!(queue.take_held_feishu("session", &id, turn).is_none());
+            drop(written);
+            assert!(matches!(queue.poll("session"), PollOutcome::None));
+            assert!(queue.take_idle_feishu("session", "owner").is_err());
+            assert!(acknowledgment.unwrap().await.is_err());
+            assert_eq!(
+                answer.recv().await.unwrap().stdout,
+                "[user_interjection]\nqueued text"
+            );
+            assert_eq!(queue.pending_count("session"), 0);
+            queue.composer_closed("session");
+            assert!(queue
+                .take_idle_feishu("session", "owner")
+                .unwrap()
+                .is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_decision_releases_its_interjections_to_the_hook() {
+        use crate::agents::interject::PollOutcome;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::test_state(dir.path());
+        let task = interject_task(false);
+        let context = interject_recovery(dir.path(), &task);
+        assert!(context
+            .store
+            .decide(&context.id, &serde_json::json!({}))
+            .unwrap());
+        let (coordinator, _answer) = interject_coordinator(&state, &task, Some(context));
+        state
+            .interject
+            .append("session", "follow up", Vec::new(), None);
+        assert!(!coordinator.try_submit(interject_answer()));
+        assert!(matches!(
+            state.interject.poll("session"),
+            PollOutcome::Message { delivery, .. } if delivery.text == "follow up"
+        ));
+    }
+
     #[tokio::test]
     async fn agent_note_interjection_stays_queued_for_ask_user_question() {
         let dir = tempfile::tempdir().unwrap();
@@ -7611,6 +7688,10 @@ mod tests {
             .append("session", "after restart", Vec::new(), None);
         let (coordinator, mut rx) = interject_coordinator(&restored, &task, Some(context));
         assert!(coordinator.restore_answer().unwrap());
+        assert!(matches!(
+            restored.interject.poll("session"),
+            crate::agents::interject::PollOutcome::None
+        ));
         assert_eq!(
             rx.recv().await.unwrap().stdout,
             "[user_interjection]\nbefore crash"

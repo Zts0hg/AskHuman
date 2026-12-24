@@ -30,8 +30,8 @@ pub(crate) struct HistoryBinding {
 /// The messages a human queued for the Agent session that is waiting on a request, so the answer
 /// can carry them (spec agent-notes D19).
 pub(crate) trait PendingInterjectionSource: Send + Sync {
-    /// What is queued now, with the ids `remove_delivered` takes. Does not remove anything.
-    fn snapshot(&self) -> Vec<(String, Interjection)>;
+    /// Reserve the queued messages against concurrent hooks for the lifetime of this answer.
+    fn snapshot(&self, owner: std::sync::Weak<()>) -> Vec<(String, Interjection)>;
     /// Drops the entries whose answer has been delivered; later arrivals stay queued.
     fn remove_delivered(&self, ids: &[String]);
 }
@@ -104,6 +104,7 @@ struct Inner {
 struct AcceptedAnswer {
     result: ChannelResult,
     interjection_ids: Vec<String>,
+    interjection_guard: Arc<()>,
     note_reply: Option<crate::history::NoteReply>,
 }
 
@@ -451,14 +452,20 @@ impl Coordinator {
         if !persisted || result.action != ChannelAction::Send || request.recovery.is_none() {
             result.interjections.clear();
         }
-        if let Some(context) = request.recovery.as_ref().filter(|_| !persisted) {
-            if let Some(source) = self
-                .interjection_source
-                .get()
-                .filter(|_| result.action == ChannelAction::Send)
-            {
-                (interjection_ids, result.interjections) = source.snapshot().into_iter().unzip();
+        let interjection_guard = Arc::new(());
+        if let Some(source) = self.interjection_source.get().filter(|_| {
+            request.recovery.is_some()
+                && result.action == ChannelAction::Send
+                && (!persisted || !interjection_ids.is_empty())
+        }) {
+            // A restored answer also excludes hooks during finalization, but carries only
+            // the messages in its saved decision. Later arrivals stay in the queue.
+            let snapshot = source.snapshot(Arc::downgrade(&interjection_guard));
+            if !persisted {
+                (interjection_ids, result.interjections) = snapshot.into_iter().unzip();
             }
+        }
+        if let Some(context) = request.recovery.as_ref().filter(|_| !persisted) {
             let mut decision = serde_json::json!({
                 "answer": result,
                 "directive": directive,
@@ -525,6 +532,7 @@ impl Coordinator {
             *self.result.lock().unwrap() = Some(AcceptedAnswer {
                 result,
                 interjection_ids,
+                interjection_guard,
                 note_reply,
             });
 
@@ -661,6 +669,7 @@ impl Coordinator {
         let Some(AcceptedAnswer {
             mut result,
             interjection_ids,
+            interjection_guard: _interjection_guard,
             note_reply,
         }) = result
         else {
