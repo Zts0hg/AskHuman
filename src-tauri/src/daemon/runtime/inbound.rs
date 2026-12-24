@@ -1014,7 +1014,7 @@ fn idle_exit_rejects_feishu_commands_before_their_first_reply() {
     assert!(begin_idle_exit(&state, Duration::ZERO));
     // No executor or I/O driver: all three handlers must return on their first poll.
     for command in ["/status", "/status 7", "/msg 7 hello"] {
-        let mut request = Box::pin(handle_inbound(&state, "feishu", Some(command), &event));
+        let mut request = std::pin::pin!(handle_inbound(&state, "feishu", Some(command), &event));
         assert!(receipt_ready(request.as_mut()), "{command}");
         assert_eq!(state.active.load(Ordering::SeqCst), 0);
     }
@@ -1031,7 +1031,7 @@ fn idle_exit_skips_only_feishu_in_a_mixed_read_receipt() {
     // A skipped Feishu notification must not wait on its outstanding queue receipt.
     let (_outstanding, pending) = tokio::sync::watch::channel(());
     let sent = Mutex::new(Vec::new());
-    let mut reads = Box::pin(read_receipts(
+    let mut reads = std::pin::pin!(read_receipts(
         &state,
         "session",
         crate::agents::interject::ReadReceipts {
@@ -1160,7 +1160,7 @@ async fn feishu_read_waits_for_every_queued_reply_without_holding_other_channels
     let _later = queue();
     let sent = Mutex::new(Vec::new());
     let active = state.active.load(Ordering::SeqCst);
-    let mut reads = Box::pin(read_receipts(
+    let mut reads = std::pin::pin!(read_receipts(
         &state,
         sid,
         delivery.read_receipts(receipt_channels),
@@ -1212,11 +1212,11 @@ async fn feishu_queue_replies_survive_a_cancelled_predecessor_and_a_failed_send(
     let mut first = Box::pin(send_explicit_reply(queue("one"), std::future::pending()));
     assert!(!receipt_ready(first.as_mut()));
     let middle = queue("one");
-    let mut failed = Box::pin(send_explicit_reply(queue("one"), async {
+    let mut failed = std::pin::pin!(send_explicit_reply(queue("one"), async {
         Err("offline".into())
     }));
-    let mut last = Box::pin(send_explicit_reply(queue("one"), async { Ok(()) }));
-    let mut other = Box::pin(send_explicit_reply(queue("other"), async { Ok(()) }));
+    let mut last = std::pin::pin!(send_explicit_reply(queue("one"), async { Ok(()) }));
+    let mut other = std::pin::pin!(send_explicit_reply(queue("other"), async { Ok(()) }));
     assert!(receipt_ready(other.as_mut()));
     assert!(!receipt_ready(failed.as_mut()));
     drop(middle);
@@ -4204,7 +4204,7 @@ fn numbered_feishu_commands_keep_their_order_across_listener_replacement() {
         assert!(!receipt_ready(first.as_mut()));
         stop_listener(&state, "feishu");
         let _new = listeners.claim("feishu").unwrap();
-        let mut second = Box::pin(handle_inbound(
+        let mut second = std::pin::pin!(handle_inbound(
             &state,
             "feishu",
             Some("/msg 7 second"),
