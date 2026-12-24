@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -135,6 +135,16 @@ pub enum PollOutcome {
     Hold(oneshot::Receiver<WaitOutcome>),
 }
 
+struct Waiter {
+    sender: oneshot::Sender<WaitOutcome>,
+    turn: Option<Weak<()>>,
+}
+
+// The registry owns the only strong reference. A hook must never prolong its own turn.
+fn turn_expired(turn: Option<&Weak<()>>) -> bool {
+    turn.is_some_and(|turn| turn.strong_count() == 0)
+}
+
 /// 单 session 的插话状态。
 #[derive(Default)]
 struct Entry {
@@ -146,12 +156,20 @@ struct Entry {
     /// composer 打开计数（连接态：连接断开＝关闭；正常每 session 至多 1，计数防重入）。
     composers: usize,
     /// 等待中的 hook（Hold 状态的连接）。提交时一个拿 Message、其余 Release；取消/关窗全 Release。
-    waiters: Vec<oneshot::Sender<WaitOutcome>>,
+    waiters: Vec<Waiter>,
 }
 
 impl Entry {
     fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.composers == 0 && self.waiters.is_empty()
+    }
+
+    fn prune_waiters(&mut self) {
+        for waiter in self.waiters.extract_if(.., |w| {
+            w.sender.is_closed() || turn_expired(w.turn.as_ref())
+        }) {
+            let _ = waiter.sender.send(WaitOutcome::Release);
+        }
     }
 }
 
@@ -617,7 +635,20 @@ impl InterjectStore {
     /// hook poll（D3 三态）：有消息 → 原子出队；composer 打开 → 挂起；都没有 → 放行。
     /// Message 分支消费了队列，调用方需随后 `persist` + 广播徽标变化。
     pub fn poll(&self, session_id: &str) -> PollOutcome {
+        self.poll_inner(session_id, None)
+    }
+
+    /// A held poll may outlive the turn that admitted it, even on a live hook connection.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn poll_for_turn(&self, session_id: &str, turn: Weak<()>) -> PollOutcome {
+        self.poll_inner(session_id, Some(turn))
+    }
+
+    fn poll_inner(&self, session_id: &str, turn: Option<Weak<()>>) -> PollOutcome {
         let mut map = self.inner.lock().unwrap();
+        if turn_expired(turn.as_ref()) {
+            return PollOutcome::None;
+        }
         let Some(e) = map.get_mut(session_id) else {
             return PollOutcome::None;
         };
@@ -634,10 +665,9 @@ impl InterjectStore {
             };
         }
         if e.composers > 0 {
-            // 顺带清理已死的等待者（hook 连接断开后其接收端已 drop）。
-            e.waiters.retain(|w| !w.is_closed());
-            let (tx, rx) = oneshot::channel();
-            e.waiters.push(tx);
+            e.prune_waiters();
+            let (sender, rx) = oneshot::channel();
+            e.waiters.push(Waiter { sender, turn });
             return PollOutcome::Hold(rx);
         }
         PollOutcome::None
@@ -658,7 +688,7 @@ impl InterjectStore {
         e.composers = e.composers.saturating_sub(1);
         if e.composers == 0 {
             for w in e.waiters.drain(..) {
-                let _ = w.send(WaitOutcome::Release);
+                let _ = w.sender.send(WaitOutcome::Release);
             }
         }
         if e.is_empty() {
@@ -678,7 +708,7 @@ impl InterjectStore {
         e.entries.clear();
         e.receipt_channels.clear();
         for w in e.waiters.drain(..) {
-            let _ = w.send(WaitOutcome::Release);
+            let _ = w.sender.send(WaitOutcome::Release);
         }
         if e.is_empty() {
             map.remove(session_id);
@@ -733,21 +763,21 @@ impl InterjectStore {
     /// 无等待者 / 队列为空则不动。
     fn try_deliver(e: &mut Entry) {
         if e.entries.is_empty() || e.waiters.is_empty() {
-            // 无可交付内容时也顺带放行等待者？不——等待者由 composer 关闭事件放行；
-            // 空提交（=撤回）不代表 composer 关闭。这里只清理已死连接。
-            e.waiters.retain(|w| !w.is_closed());
+            // An empty submission leaves the composer open and live hooks waiting.
+            e.prune_waiters();
             return;
         }
         let delivery = InterjectDelivery::from_entries(e.entries.clone());
         let mut delivered = false;
         for w in e.waiters.drain(..) {
-            if !delivered {
-                // send 失败（接收端已 drop）→ 尝试下一个等待者。
-                if w.send(WaitOutcome::Message(delivery.clone())).is_ok() {
-                    delivered = true;
-                }
+            if delivered || turn_expired(w.turn.as_ref()) {
+                let _ = w.sender.send(WaitOutcome::Release);
             } else {
-                let _ = w.send(WaitOutcome::Release);
+                // A disconnected hook leaves the batch available to the next waiter.
+                delivered = w
+                    .sender
+                    .send(WaitOutcome::Message(delivery.clone()))
+                    .is_ok();
             }
         }
         if delivered {
@@ -761,6 +791,7 @@ impl InterjectStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     #[test]
     fn note_reply_is_not_published_when_its_queue_checkpoint_fails() {
@@ -985,6 +1016,82 @@ mod tests {
             WaitOutcome::Message(delivery) => assert_eq!(delivery.text, "msg"),
             _ => panic!("expected message"),
         }
+    }
+
+    #[test]
+    fn expired_hold_leaves_the_message_and_receipt_for_the_next_turn() {
+        let store = InterjectStore::new();
+        store.composer_opened("s");
+        let old = Arc::new(());
+        let expired = Arc::downgrade(&old);
+        let PollOutcome::Hold(mut hook) = store.poll_for_turn("s", expired.clone()) else {
+            panic!("expected hold")
+        };
+        drop(old);
+        assert_eq!(store.append("s", "next", vec![], Some("feishu")), 1);
+        assert!(matches!(hook.try_recv(), Ok(WaitOutcome::Release)));
+        assert!(matches!(
+            store.poll_for_turn("s", expired),
+            PollOutcome::None
+        ));
+
+        let current = Arc::new(());
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = store.poll_for_turn("s", Arc::downgrade(&current))
+        else {
+            panic!("expected the queued message")
+        };
+        assert_eq!(delivery.text, "next");
+        assert_eq!(receipt_channels, ["feishu"]);
+        assert_eq!(store.pending_count("s"), 0);
+        let PollOutcome::Hold(mut next) = store.poll_for_turn("s", Arc::downgrade(&current)) else {
+            panic!("the composer must still be open")
+        };
+        store.composer_closed("s");
+        assert!(matches!(next.try_recv(), Ok(WaitOutcome::Release)));
+    }
+
+    #[test]
+    fn delivery_skips_an_expired_turn_and_wakes_only_one_live_hook() {
+        let store = InterjectStore::new();
+        store.composer_opened("s");
+        let old = Arc::new(());
+        let current = Arc::new(());
+        let hold = |turn| match store.poll_for_turn("s", Arc::downgrade(turn)) {
+            PollOutcome::Hold(rx) => rx,
+            _ => panic!("expected hold"),
+        };
+        let mut stale = hold(&old);
+        let mut live = hold(&current);
+        let PollOutcome::Hold(mut other) = store.poll("s") else {
+            panic!("expected hold")
+        };
+        drop(old);
+        assert_eq!(store.append("s", "current", vec![], Some("feishu")), 0);
+        assert!(matches!(stale.try_recv(), Ok(WaitOutcome::Release)));
+        assert!(matches!(live.try_recv(), Ok(WaitOutcome::Message(d)) if d.text == "current"));
+        assert!(matches!(other.try_recv(), Ok(WaitOutcome::Release)));
+        assert_eq!(store.pending_count("s"), 0);
+    }
+
+    #[test]
+    fn a_new_poll_releases_expired_hooks_without_disturbing_an_ordinary_hold() {
+        let store = InterjectStore::new();
+        store.composer_opened("s");
+        let old = Arc::new(());
+        let PollOutcome::Hold(mut stale) = store.poll_for_turn("s", Arc::downgrade(&old)) else {
+            panic!("expected hold")
+        };
+        drop(old);
+        let PollOutcome::Hold(mut live) = store.poll("s") else {
+            panic!("expected hold")
+        };
+        assert!(matches!(stale.try_recv(), Ok(WaitOutcome::Release)));
+        store.submit("s", "", vec![]);
+        store.submit("s", "ordinary", vec![]);
+        assert!(matches!(live.try_recv(), Ok(WaitOutcome::Message(d)) if d.text == "ordinary"));
     }
 
     #[test]

@@ -1036,6 +1036,9 @@ pub(super) async fn handle_select_card_action(
             // 单选卡不动：先空 ACK，再回纯文本详情（可继续点其它 agent）。
             let request = state.begin_feishu_request(channel_id);
             let _ = ack.send(None);
+            let Ok(request) = request else {
+                return;
+            };
             let state = state.clone();
             let channel = channel_id.to_owned();
             finish_status_action(request, async move {
@@ -1149,7 +1152,7 @@ async fn only_macos_feishu_frees_the_card_route_while_status_is_loading() {
     let before = state.active.load(Ordering::SeqCst);
     for channel in ["feishu", "slack"] {
         let detached = cfg!(target_os = "macos") && channel == "feishu";
-        let request = state.begin_feishu_request(channel);
+        let request = state.begin_feishu_request(channel).unwrap();
         let (started, loading) = oneshot::channel();
         let (resume, paused) = oneshot::channel();
         let (sent, finished) = oneshot::channel();

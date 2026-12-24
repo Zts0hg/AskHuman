@@ -386,7 +386,10 @@ async fn dispatch_in(
             // Keep submission ordered, but leave the listener free for other commands.
             // Finish the provisional send before delivering the verified result.
             let config = config.clone();
-            let request = state.begin_feishu_request("feishu");
+            // The command still holds its admission until this handoff completes.
+            let Ok(request) = state.begin_feishu_request("feishu") else {
+                return Handled::Silent;
+            };
             tokio::spawn(async move {
                 let _request = request;
                 let notice = send_receipt(&config, IdleReceipt::Submitted, lang);
