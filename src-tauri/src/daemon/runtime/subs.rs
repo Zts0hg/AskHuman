@@ -654,6 +654,117 @@ mod hold_tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn evicted_numbered_input_survives_restart_before_the_first_tool_report() {
+        use crate::agents::result::Observation;
+
+        let sid = "evicted-cli";
+        let poll = |state: &Arc<ServerState>| {
+            let report = Observation {
+                turn_id: Some("next-turn".into()),
+                tool_started: true,
+                ..Default::default()
+            };
+            state
+                .agents
+                .with_codex_poll(sid, &report, |turn, _| {
+                    take_with_receipts(state, sid, || state.interject.poll_for_turn(sid, turn))
+                })
+                .unwrap()
+        };
+        for interrupted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let agents = &state.agents;
+            agents.apply_event(
+                AgentKind::Codex,
+                LifecycleEvent::TurnStart,
+                sid,
+                None,
+                None,
+                1,
+            );
+            agents
+                .with_codex_work(sid, || {
+                    state.interject.append_feishu(sid, "queued", "owner")
+                })
+                .unwrap();
+            state.interject.persist();
+            agents.apply_event(
+                AgentKind::Codex,
+                LifecycleEvent::TurnEnd,
+                sid,
+                None,
+                None,
+                2,
+            );
+            assert!(agents.ttl_sweep());
+            for i in 0..10 {
+                agents.apply_event(
+                    AgentKind::Claude,
+                    LifecycleEvent::SessionEnd,
+                    &format!("later-{i}"),
+                    None,
+                    None,
+                    0,
+                );
+            }
+            assert!(!agents.knows_session(AgentKind::Codex, sid));
+            assert!(agents.begin_codex_check(sid).is_some());
+            assert!(!agents.prune_interjections(&state.interject));
+            if interrupted {
+                // Stop inside the first frame, before applying the activity to the registry.
+                let (_hook, daemon) = duplex(1);
+                let mut writer: Writer = Box::new(daemon);
+                let mut answer = std::pin::pin!(answer_interject_batch(
+                    &state,
+                    &mut writer,
+                    sid,
+                    poll(&state),
+                ));
+                assert!(answer
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending());
+                assert_eq!(state.interject.pending_count(sid), 0);
+                state.interject.persist();
+            }
+            drop(state);
+
+            // The evicted CLI was absent from both persisted registry lists.
+            let restarted = test_state(dir.path());
+            let path = dir.path().join("interject.json");
+            assert!(restarted.agents.begin_codex_check(sid).is_none());
+            assert!(!restarted.agents.prune_interjections(&restarted.interject));
+            restarted.interject.persist();
+            let expected = restarted.interject.snapshot(sid);
+            let batch = poll(&restarted);
+            assert!(!restarted.agents.prune_interjections(&restarted.interject));
+            restarted.interject.persist();
+            assert_eq!(InterjectStore::load_from(&path).snapshot(sid), expected);
+            assert!(restarted.agents.begin_codex_check(sid).is_none());
+            let (hook, daemon) = duplex(4096);
+            let mut writer: Writer = Box::new(daemon);
+            let mut reader = BufReader::new(hook);
+            let (_, frame) = tokio::join!(
+                answer_interject_batch(&restarted, &mut writer, sid, batch),
+                ipc::read_msg(&mut reader)
+            );
+            let Some(ServerMsg::InterjectDecision { action, text, .. }) = frame.unwrap() else {
+                panic!("expected an interjection decision")
+            };
+            assert_eq!(action, ipc::InterjectAction::Message);
+            if interrupted {
+                assert!(text.starts_with("queued\n[AskHuman recovery]"));
+                assert_eq!(text.matches("[AskHuman recovery]").count(), 1);
+            } else {
+                assert_eq!(text, "queued");
+            }
+            assert_eq!(InterjectStore::load_from(&path).pending_count(sid), 0);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn ended_turn_releases_the_hook_without_consuming_its_feishu_notification() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());

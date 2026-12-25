@@ -711,6 +711,9 @@ impl Coordinator {
         if let Some(source) = source.filter(|_| !result.interjections.is_empty()) {
             if outcome.exit_code == 0 {
                 source.remove_delivered(&interjection_ids);
+                if let Some(context) = &request.recovery {
+                    context.record_rendered_interjections(interjection_ids);
+                }
             } else {
                 source.abandon(&owner);
             }

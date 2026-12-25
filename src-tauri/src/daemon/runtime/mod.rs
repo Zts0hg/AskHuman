@@ -2051,8 +2051,8 @@ enum Control {
     Closed,
 }
 
-// The recovery store saves a terminal answer before it is released to the
-// caller. Its saved input IDs can settle a stale queue even after cleanup failed.
+// A saved decision is intent. Only IDs recorded with the terminal answer
+// can settle a stale queue after a failed write or an interrupted recovery.
 fn completed_interjections(store: &super::recovery::Store, id: &str) -> Vec<String> {
     let Ok(Some(saved)) = store.request(id) else {
         return Vec::new();
@@ -2061,9 +2061,11 @@ fn completed_interjections(store: &super::recovery::Store, id: &str) -> Vec<Stri
     {
         return Vec::new();
     }
-    saved
-        .decision
-        .and_then(|decision| serde_json::from_value(decision["interjection_ids"].clone()).ok())
+    store
+        .load_checkpoint(id, super::recovery::RENDERED_INTERJECTIONS)
+        .ok()
+        .flatten()
+        .and_then(|ids| serde_json::from_value(ids).ok())
         .unwrap_or_default()
 }
 
@@ -7782,10 +7784,7 @@ mod tests {
         assert!(coordinator.restore_answer().unwrap());
         let result = rx.recv().await.unwrap();
         assert_eq!(result.stdout, "[user_interjection]\nfirst");
-        context
-            .store
-            .finish(&context.id, &Outcome::Ask(result))
-            .unwrap();
+        context.finish(&Outcome::Ask(result)).unwrap();
         context.store.delivered(&call).unwrap();
         drop(coordinator);
         drop(context);
@@ -7818,6 +7817,71 @@ mod tests {
             .prune_except(after_expiry, &restored.checkpointed_requests())
             .unwrap();
         assert!(store.request(&request_id).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn restoring_a_decision_cannot_confirm_input_omitted_after_a_failed_prepare() {
+        use crate::agents::interject::InterjectStore;
+        use crate::daemon::recovery::{Call, Outcome, Store};
+
+        for whats_next in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("interject.json");
+            let original = dir.path().join("last-queue");
+            let state = super::test_state(dir.path());
+            let mut task = interject_task(whats_next);
+            task.agent_kind = Some("codex".into());
+            let call = Call::new();
+            let context = interject_recovery_with_call(dir.path(), &task, &call);
+            state.interject.append_feishu("session", "first", "owner");
+            save_answer_with_interjections(&state, &context);
+            let guard = Arc::new(());
+            let owner = Arc::downgrade(&guard);
+            let entries = state
+                .interject
+                .snapshot_for_answer("session", owner.clone());
+            let id = &entries[0].0;
+            assert!(state.interject.checkpoint_answer(
+                "session",
+                &owner,
+                std::slice::from_ref(id),
+                &context.id,
+            ));
+            drop(guard);
+            drop(state);
+
+            // The second preparation fails, leaving the previous atomic snapshot
+            // and the accepted answer intact. The answer itself can still succeed.
+            let state = super::test_state(dir.path());
+            std::fs::rename(&path, &original).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
+            assert!(coordinator.restore_answer().unwrap());
+            let result = rx.recv().await.unwrap();
+            assert_eq!(result.exit_code, 0);
+            assert!(!result.stdout.contains("first"));
+            assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(&original, &path).unwrap();
+            context.finish(&Outcome::Ask(result)).unwrap();
+            context.store.delivered(&call).unwrap();
+            state.interject.append_feishu("session", "later", "owner");
+            state.interject.persist();
+            drop(coordinator);
+            drop(context);
+            drop(state);
+
+            let store = Store::open(&dir.path().join("requests.sqlite3")).unwrap();
+            let restarted = InterjectStore::load_reconciled(&path, |request| {
+                super::completed_interjections(&store, request)
+            });
+            let batch = restarted.snapshot("session");
+            assert_eq!(batch.len(), 2);
+            assert_eq!(&batch[0].0, id);
+            assert!(batch[0].1.message.starts_with("first\n[AskHuman recovery]"));
+            assert_eq!(batch[1].1.message, "later");
+        }
     }
 
     #[cfg(target_os = "macos")]
