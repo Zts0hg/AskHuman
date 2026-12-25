@@ -464,9 +464,7 @@ impl InterjectStore {
         let mut consumed = HashSet::new();
         for request in parsed.answer_requests.values().collect::<HashSet<_>>() {
             for id in completed_ids(request) {
-                if parsed.answer_requests.get(&id) == Some(request)
-                    && parsed.uncertain_feishu.contains(&id)
-                {
+                if parsed.answer_requests.get(&id) == Some(request) {
                     consumed.insert(id);
                 }
             }
@@ -516,7 +514,7 @@ impl InterjectStore {
                 })
                 .collect();
             let before = entries.len();
-            entries.retain(|entry| !entry.recovering() || !consumed.contains(&entry.id));
+            entries.retain(|entry| !consumed.contains(&entry.id));
             if !sid.is_empty() && !entries.is_empty() {
                 // 仅为仍有待送达条目的 session 恢复来源渠道（回执只在消息被消费时才有意义）。
                 let mut receipt_channels: Vec<String> = parsed
@@ -620,7 +618,7 @@ impl InterjectStore {
                             .insert(item.id.clone(), request.clone());
                     }
                 }
-                if item.recovering() || handing_off {
+                if item.recovering() || (handing_off && item.feishu_owner.is_some()) {
                     data.uncertain_feishu.insert(item.id.clone());
                 }
                 items.push(item);
@@ -675,16 +673,11 @@ impl InterjectStore {
         &self,
         sid: &str,
         owner: &Weak<()>,
-        numbered_ids: &[String],
+        ids: &[String],
         request: &str,
     ) -> bool {
-        numbered_ids.is_empty()
-            || self.checkpoint_handoff(
-                sid,
-                owner,
-                numbered_ids.iter().cloned().collect(),
-                Some(request),
-            )
+        ids.is_empty()
+            || self.checkpoint_handoff(sid, owner, ids.iter().cloned().collect(), Some(request))
     }
 
     fn checkpoint_handoff(
@@ -705,7 +698,7 @@ impl InterjectStore {
                 && entry
                     .entries
                     .iter()
-                    .filter(|item| item.feishu_owner.is_some() && ids.contains(&item.id))
+                    .filter(|item| ids.contains(&item.id))
                     .count()
                     != ids.len()
             {
@@ -742,9 +735,13 @@ impl InterjectStore {
         durable: &mut HashMap<String, String>,
     ) -> anyhow::Result<()> {
         // Resolving one answer must not discard other interrupted associations.
-        for (id, request) in durable.iter() {
-            if data.uncertain_feishu.contains(id) && !data.answer_requests.contains_key(id) {
-                data.answer_requests.insert(id.clone(), request.clone());
+        if !durable.is_empty() {
+            for id in data.ids.values().flatten() {
+                if let Some(request) = durable.get(id) {
+                    data.answer_requests
+                        .entry(id.clone())
+                        .or_insert_with(|| request.clone());
+                }
             }
         }
         let json = serde_json::to_string_pretty(&data)?;
@@ -1517,6 +1514,42 @@ mod tests {
         drop(delivery);
         queue.persist();
         assert_eq!(InterjectStore::load_from(&path).queued_text("s"), "later");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mixed_answer_settles_all_rendered_ids_but_warns_only_numbered_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = InterjectStore::at(path.clone());
+        queue.append_feishu("s", "numbered", "owner");
+        queue.append("s", "ordinary", Vec::new(), Some("telegram"));
+        let guard = Arc::new(());
+        let owner = Arc::downgrade(&guard);
+        let ids: Vec<_> = queue
+            .snapshot_for_answer("s", owner.clone())
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        queue.append("s", "ordinary", Vec::new(), Some("slack"));
+        assert!(queue.checkpoint_answer("s", &owner, &ids, "request"));
+        let interrupted = InterjectStore::load_from(&path);
+        let entries = interrupted.snapshot("s");
+        assert_eq!(
+            entries[0].1.message,
+            format!("numbered\n{RECOVERY_WARNING}")
+        );
+        assert_eq!(entries[1].1.message, "ordinary");
+        assert_eq!(entries[2].1.message, "ordinary");
+        // A further save before the previous terminal result is read must retain both links.
+        interrupted.persist();
+        let settled = InterjectStore::load_reconciled(&path, |request| {
+            assert_eq!(request, "request");
+            ids.clone()
+        });
+        assert!(settled.checkpointed_requests().is_empty());
+        assert_eq!(settled.snapshot("s"), entries[2..]);
+        assert_eq!(InterjectStore::load_from(&path).snapshot("s"), entries[2..]);
     }
 
     #[cfg(target_os = "macos")]

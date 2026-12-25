@@ -8,7 +8,7 @@ use super::RenderOutcome;
 use crate::channels::{Channel, Interruption};
 use crate::i18n::{self, Lang};
 use crate::models::{AskRequest, ChannelAction, ChannelResult, Interjection};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -37,13 +37,8 @@ pub(crate) trait PendingInterjectionSource: Send + Sync {
         owner: std::sync::Weak<()>,
         saved_ids: Option<&[String]>,
     ) -> crate::agents::interject::AnswerSnapshot;
-    /// Checkpoint the numbered entries claimed by this decision.
-    fn prepare(
-        &self,
-        owner: &std::sync::Weak<()>,
-        numbered_ids: &[String],
-        request_id: &str,
-    ) -> bool;
+    /// Checkpoint every rendered entry when the answer includes numbered input.
+    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String], request_id: &str) -> bool;
     fn abandon(&self, owner: &std::sync::Weak<()>);
     /// Drops the entries whose answer has been delivered; later arrivals stay queued.
     fn remove_delivered(&self, ids: &[String]);
@@ -141,7 +136,7 @@ impl RenderedInterjections {
 
 struct SavedInterjections {
     ids: Vec<String>,
-    numbered_ids: HashSet<String>,
+    numbered: bool,
 }
 
 impl SavedInterjections {
@@ -152,7 +147,9 @@ impl SavedInterjections {
     ) -> (Vec<String>, Vec<Interjection>) {
         // A hook may already have taken the message, or the one recovery attempt
         // may have been spent. Only the current queue can supply a numbered item
-        // and determine whether it needs a warning.
+        // and determine whether it needs a warning. A mixed batch stays in the
+        // queue through the terminal commit, so missing companions have also
+        // been consumed or withdrawn.
         let mut pending: HashMap<_, _> = entries.into_iter().collect();
         self.ids
             .into_iter()
@@ -160,7 +157,7 @@ impl SavedInterjections {
             .filter_map(|(id, prior)| {
                 let item = match pending.remove(&id) {
                     Some(current) => current,
-                    None if self.numbered_ids.contains(&id) => return None,
+                    None if self.numbered => return None,
                     None => prior,
                 };
                 Some((id, item))
@@ -453,28 +450,13 @@ impl Coordinator {
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default();
-        let numbered_ids = match decision.get("numbered_interjection_ids") {
-            Some(ids) => serde_json::from_value(ids.clone())?,
-            // A previous version did not record the origin of plain Codex text.
-            // Preserve attachments and note replies. Never recreate a missing
-            // possible numbered entry from its text alone.
-            None if cfg!(target_os = "macos")
-                && matches!(&saved.request.task, crate::daemon::recovery::Task::Ask(task)
-                    if task.agent_kind.as_deref() == Some("codex")) =>
-            {
-                ids.iter()
-                    .zip(&result.interjections)
-                    .filter(|(id, item)| {
-                        !id.starts_with("legacy-")
-                            && item.attachments.is_empty()
-                            && item.in_reply_to.is_none()
-                            && item.annotations.is_empty()
-                    })
-                    .map(|(id, _)| id.clone())
-                    .collect()
-            }
-            None => HashSet::new(),
-        };
+        // Before numbered Feishu delivery, the saved answer was authoritative
+        // even after the queue had been cleared. Ordinary UUIDs carry no origin.
+        let numbered_ids: Vec<String> = decision
+            .get("numbered_interjection_ids")
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()?
+            .unwrap_or_default();
         // Do not reserve unread input during channel finalization for a dead caller.
         if !numbered_ids.is_empty() && !context.has_waiting_call() {
             ids.clear();
@@ -486,7 +468,10 @@ impl Coordinator {
             .flatten();
         Ok(self.try_submit_inner(
             result,
-            Some(SavedInterjections { ids, numbered_ids }),
+            Some(SavedInterjections {
+                ids,
+                numbered: !numbered_ids.is_empty(),
+            }),
             None,
             directive,
             note_reply,
@@ -796,7 +781,8 @@ impl Coordinator {
                 // Restoration also finalizes decisions whose original process has
                 // exited. Only a remaining caller can receive a queued instruction.
                 !numbered_ids.is_empty()
-                    && (!ctx.has_waiting_call() || !source.prepare(&owner, &numbered_ids, &ctx.id))
+                    && (!ctx.has_waiting_call()
+                        || !source.prepare(&owner, &interjection_ids, &ctx.id))
             })
         }) {
             // The answer can still reach the caller. Leave the whole batch for a later reader.
