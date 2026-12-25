@@ -315,7 +315,7 @@ pub struct RequestContext {
     finished: AtomicBool,
     // Scoped to this rendering attempt. A restored decision can carry more
     // input than the answer actually returned to the caller.
-    rendered_interjections: std::sync::OnceLock<Vec<String>>,
+    rendered_interjections: Mutex<Option<crate::app::coordinator::RenderedInterjections>>,
     pending: Mutex<std::collections::HashMap<String, serde_json::Map<String, Value>>>,
     routing: Mutex<()>,
 }
@@ -454,18 +454,34 @@ impl RequestContext {
         self.operations.load(Ordering::SeqCst) == 0
     }
 
-    pub(crate) fn record_rendered_interjections(&self, ids: Vec<String>) {
-        // The coordinator emits its answer only once.
-        let _ = self.rendered_interjections.set(ids);
+    pub(crate) fn has_waiting_call(&self) -> bool {
+        self.store
+            .active_calls(&self.id)
+            .is_ok_and(|count| count > 0)
+    }
+
+    pub(crate) fn record_rendered_interjections(
+        &self,
+        batch: crate::app::coordinator::RenderedInterjections,
+    ) {
+        *self.rendered_interjections.lock().unwrap() = Some(batch);
     }
 
     pub(crate) fn finish(&self, outcome: &Outcome) -> Result<()> {
-        let ids = self
-            .rendered_interjections
-            .get()
-            .map(Vec::as_slice)
+        let mut pending = self.rendered_interjections.lock().unwrap();
+        let ids = pending
+            .as_ref()
+            .map(|batch| batch.ids.as_slice())
             .unwrap_or_default();
-        self.store.finish_with_interjections(&self.id, outcome, ids)
+        self.store
+            .finish_with_interjections(&self.id, outcome, ids)?;
+        // A failed commit keeps the reservation and the checkpoint intact.
+        let batch = pending.take();
+        drop(pending);
+        if let Some(batch) = batch {
+            batch.finish(matches!(outcome, Outcome::Ask(answer) if answer.exit_code == 0));
+        }
+        Ok(())
     }
 
     pub fn mark_finished(&self) {

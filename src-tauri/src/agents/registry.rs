@@ -215,6 +215,8 @@ struct CodexPolls {
     turn_id: Option<String>,
     turn: Arc<()>,
     display: Arc<()>,
+    // A restored interjection can be read before the first tool registers its session.
+    receipt_seq: Option<u64>,
 }
 
 #[derive(Default)]
@@ -253,6 +255,24 @@ impl Inner {
                 &id,
             );
         }
+    }
+
+    /// A history read can identify a new turn before either lifecycle hook arrives.
+    /// Replace only the poll identity, leaving the shared session record unchanged.
+    #[cfg(target_os = "macos")]
+    fn observe_running_codex_turn(&mut self, sid: &str, id: &str) {
+        if self.active_turn(AgentKind::Codex, sid) == Some(id) {
+            return;
+        }
+        self.end_codex_polls(sid);
+        // A turn with no tool poll may still be named on the working record.
+        if let Some(previous) = self.active_turn(AgentKind::Codex, sid).map(str::to_owned) {
+            remember_closed_turn(
+                self.closed_codex_turns.entry(sid.to_owned()).or_default(),
+                &previous,
+            );
+        }
+        self.codex_polls.entry(sid.to_owned()).or_default().turn_id = Some(id.to_owned());
     }
 
     fn record(&self, kind: AgentKind, session_id: &str) -> Option<&AgentRecord> {
@@ -336,6 +356,9 @@ impl Inner {
         if kind == AgentKind::Codex {
             if let Some(previous) = self.evicted_codex_cli.remove(session_id) {
                 return previous.seq;
+            }
+            if let Some(seq) = self.codex_polls.get(session_id).and_then(|p| p.receipt_seq) {
+                return seq;
             }
         }
         #[cfg(not(target_os = "macos"))]
@@ -2527,9 +2550,19 @@ impl AgentRegistry {
         sid: &str,
         check: u64,
         state: ThreadState,
-        finished: Option<&str>,
+        turn_id: Option<&str>,
     ) -> bool {
         let mut inner = self.inner.lock().unwrap();
+        // A terminal hook may have arrived while the history response was in flight.
+        if let (ThreadState::Working, Some(id)) = (state, turn_id) {
+            if inner.codex_turn_closed(sid, id)
+                || inner
+                    .record(AgentKind::Codex, sid)
+                    .is_some_and(|r| r.closed_turn_ids.iter().any(|closed| closed == id))
+            {
+                return false;
+            }
+        }
         let Some(checks) = inner.codex_checks.get_mut(sid) else {
             return false;
         };
@@ -2545,17 +2578,21 @@ impl AgentRegistry {
         if matches!(state, ThreadState::Idle | ThreadState::Unloaded) {
             inner.end_codex_polls(sid);
         }
-        if let Some(id) = finished {
-            remember_closed_turn(
-                inner.closed_codex_turns.entry(sid.to_owned()).or_default(),
-                id,
-            );
+        if let Some(id) = turn_id {
+            match state {
+                ThreadState::Working => inner.observe_running_codex_turn(sid, id),
+                ThreadState::Idle => remember_closed_turn(
+                    inner.closed_codex_turns.entry(sid.to_owned()).or_default(),
+                    id,
+                ),
+                _ => {}
+            }
         }
         true
     }
 
     /// Admit an interjection against the same working record as the final check.
-    /// The caller may only append in memory. Persistence and broadcasts follow
+    /// The caller reserves the queue under this guard. Persistence and broadcasts follow
     /// after releasing the registry lock.
     #[cfg(target_os = "macos")]
     pub(crate) fn with_codex_work<T>(
@@ -2610,6 +2647,27 @@ impl AgentRegistry {
             Arc::downgrade(&polls.turn),
             Arc::downgrade(&polls.display),
         ))
+    }
+
+    /// Use the current daemon's number for confirmed reads. After history eviction and a
+    /// restart, only an admitted tool poll can reserve one ahead of registration. A number
+    /// on the poll alone never makes the session visible or eligible for commands.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn codex_read_seq(&self, sid: &str) -> Option<u64> {
+        if !crate::development::session::native_binding_allowed(AgentKind::Codex, sid) {
+            return None;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(record) = inner.record(AgentKind::Codex, sid) {
+            return Some(record.seq);
+        }
+        if let Some(previous) = inner.evicted_codex_cli.get(sid) {
+            return Some(previous.seq);
+        }
+        inner.codex_polls.get(sid)?;
+        let seq = inner.alloc_seq(AgentKind::Codex, sid);
+        inner.codex_polls.get_mut(sid)?.receipt_seq = Some(seq);
+        Some(seq)
     }
 
     /// A concurrent operation can supersede a result before display or submission.
@@ -3441,6 +3499,96 @@ mod tests {
         assert!(matches!(poll(&current), Some((PollOutcome::None, _))));
         assert!(r.record_codex_check(sid, fresh, ThreadState::Idle, Some("current")));
         assert!(poll(&current).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn intervening_work_retires_the_old_hook_even_if_both_turn_events_are_missing() {
+        use crate::agents::interject::{InterjectStore, PollOutcome, WaitOutcome};
+
+        for held in [true, false] {
+            let r = reg();
+            let sid = "intervening-turn";
+            let dir = tempfile::tempdir().unwrap();
+            let queue = InterjectStore::load_from(&dir.path().join("queue.json"));
+            let poll = |id| {
+                r.with_codex_poll(sid, &observed(id, None), |turn, _| {
+                    queue.poll_for_turn(sid, turn)
+                })
+            };
+            assert!(
+                r.apply_observed(
+                    AgentKind::Codex,
+                    LifecycleEvent::TurnStart,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    Some(&observed("old", None)),
+                )
+                .accepted
+            );
+            let old = held.then(|| {
+                queue.composer_opened(sid);
+                let Some(PollOutcome::Hold(rx)) = poll("old") else {
+                    panic!("the original tool should wait for input");
+                };
+                rx
+            });
+            let check = r.begin_codex_check(sid).unwrap();
+            assert!(r.record_codex_check(sid, check, ThreadState::Unverified, None));
+            assert!(r.with_codex_work(sid, || ()).is_err());
+            assert!(r.record_codex_check(sid, check, ThreadState::Working, Some("new")));
+            for body in ["one", "two"] {
+                let (_, written) = r
+                    .with_codex_work(sid, || queue.append_feishu(sid, body, "owner"))
+                    .unwrap();
+                assert!(written.is_none());
+            }
+            if let Some(mut rx) = old {
+                assert!(matches!(rx.try_recv(), Ok(WaitOutcome::Release)));
+                queue.composer_closed(sid);
+            }
+            assert!(poll("old").is_none());
+            assert!(poll("unrelated").is_none());
+            let Some(PollOutcome::Message { delivery, .. }) = poll("new") else {
+                panic!("only the new turn may read the batch");
+            };
+            assert_eq!(delivery.text, "one\n\ntwo");
+            drop(delivery);
+            assert!(matches!(poll("new"), Some(PollOutcome::None)));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_matching_history_read_preserves_a_live_hook_but_cannot_reopen_it() {
+        let r = reg();
+        let sid = "current-hook";
+        let current = observed("current", None);
+        r.upsert_working(AgentKind::Codex, sid, None, None);
+        let (turn, display) = r.with_codex_poll(sid, &current, |t, d| (t, d)).unwrap();
+        let check = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, check, ThreadState::Unverified, None));
+        assert!(r.record_codex_check(sid, check, ThreadState::Working, Some("current")));
+        assert_ne!(turn.strong_count(), 0);
+        assert_ne!(display.strong_count(), 0);
+        let next = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, next, ThreadState::Unverified, None));
+        r.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnEnd,
+            sid,
+            None,
+            None,
+            0,
+        );
+        assert!(!r.record_codex_check(sid, next, ThreadState::Working, Some("current")));
+        assert_eq!(turn.strong_count(), 0);
+        assert!(r.with_codex_poll(sid, &current, |_, _| ()).is_none());
+        assert!(r
+            .with_codex_poll(sid, &observed("next", None), |_, _| ())
+            .is_some());
     }
 
     #[cfg(target_os = "macos")]

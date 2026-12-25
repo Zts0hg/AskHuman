@@ -665,13 +665,23 @@ impl QueuedReceipt {
     fn append(
         state: &Arc<ServerState>,
         session_id: &str,
-        append: impl FnOnce() -> (usize, Option<tokio::sync::oneshot::Receiver<()>>),
-    ) -> (usize, Option<Self>) {
-        let mut sessions = state.feishu_queued.lock().unwrap();
-        let (count, written) = append();
-        if count == 0 {
-            return (0, None);
-        }
+        text: &str,
+        owner: &str,
+        lang: Lang,
+    ) -> Result<(usize, Self), String> {
+        let (mut sessions, enqueue) = state
+            .agents
+            .with_codex_work(session_id, || {
+                (
+                    state.feishu_queued.lock().unwrap(),
+                    state.interject.reserve_feishu_append(),
+                )
+            })
+            .map_err(|status| feishu_cli::work_refusal(status, lang))?;
+        let (count, written) = enqueue(session_id, text, owner).map_err(|_| match lang {
+            Lang::Zh => "消息未发送，无法保存到原会话的待送达队列。",
+            Lang::En => "Message not sent. Could not save the input to the conversation queue.",
+        })?;
         let (done, wait) = tokio::sync::watch::channel(());
         let pending = sessions.entry(session_id.to_owned()).or_default();
         let earlier = pending.clone();
@@ -684,7 +694,7 @@ impl QueuedReceipt {
             earlier,
             written,
         };
-        (count, Some(receipt))
+        Ok((count, receipt))
     }
 }
 
@@ -873,29 +883,24 @@ fn deliver_msg_with_receipt(
         ));
     }
     let append = || {
-        state
+        let count = state
             .interject
-            .append(session_id, content, Vec::new(), Some(channel_id))
+            .append(session_id, content, Vec::new(), Some(channel_id));
+        state.interject.persist();
+        count
     };
     #[cfg(target_os = "macos")]
     let (n, queued) = if let Some((_, owner)) = receipt_request
         .as_ref()
         .filter(|_| feishu_cli::cli_target(record, crate::codex_desktop::queue_send_available))
     {
-        state
-            .agents
-            .with_codex_work(session_id, || {
-                QueuedReceipt::append(state, session_id, || {
-                    state.interject.append_feishu(session_id, content, owner)
-                })
-            })
-            .map_err(|status| feishu_cli::work_refusal(status, lang))?
+        let (count, receipt) = QueuedReceipt::append(state, session_id, content, owner, lang)?;
+        (count, Some(receipt))
     } else {
         (append(), None)
     };
     #[cfg(not(target_os = "macos"))]
     let (n, queued) = (append(), None);
-    state.interject.persist();
     broadcast_agents_state(state);
     let text = if n == 0 {
         crate::i18n::tr(lang, "autoChannel.msgDeliveredNow").to_string()
@@ -951,19 +956,19 @@ fn read_receipts(
     let session_id = session_id.to_string();
     async move {
         let lang = Lang::current();
+        // Numbered Feishu reads do not need title and terminal metadata for every agent.
+        let snapshot = std::sync::LazyLock::new(|| state.agents.snapshot());
+        let legacy_seq =
+            || find_agent_by_session(&snapshot, &session_id).and_then(|r| r["seq"].as_u64());
         #[cfg(target_os = "macos")]
-        let (snapshot, retired) = if feishu_owners.is_empty() {
-            (state.agents.snapshot(), Vec::new())
+        let seq = if feishu_owners.is_empty() {
+            legacy_seq()
         } else {
-            state.agents.feishu_snapshot()
+            state.agents.codex_read_seq(&session_id)
         };
         #[cfg(not(target_os = "macos"))]
-        let (snapshot, retired): (_, Vec<serde_json::Value>) =
-            (state.agents.snapshot(), Vec::new());
-        let seq = find_agent_by_session(&snapshot, &session_id)
-            .or_else(|| retired.iter().find(|r| r["sessionId"] == session_id))
-            .and_then(|r| r["seq"].as_u64())
-            .unwrap_or(0);
+        let seq = legacy_seq();
+        let seq = seq.unwrap_or(0);
         let text =
             crate::i18n::tr(lang, "autoChannel.msgReadReceipt").replace("{id}", &seq.to_string());
         let config = state.config_snapshot();
@@ -1142,6 +1147,107 @@ async fn a_held_hook_cannot_consume_later_feishu_messages() {
     assert_eq!(state.interject.pending_count(sid), 0);
     state.interject.composer_closed(sid);
     assert!(matches!(poll("second"), Some((PollOutcome::None, _))));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn restored_codex_read_reserves_the_current_number_before_tool_registration() {
+    use crate::agents::{interject::PollOutcome, result::Observation, LifecycleEvent};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sid = "test/restored";
+    let state = test_state(dir.path());
+    let mut config = state.config_snapshot();
+    let bot = &mut config.channels.feishu;
+    bot.enabled = true;
+    bot.app_id = "example".into();
+    bot.open_id = "sender".into();
+    state.interject.reserve_feishu_append()(sid, "queued", &feishu_queue_owner(&config)).unwrap();
+    drop(state);
+
+    let state = test_state(dir.path());
+    *state.config.lock().unwrap() = config;
+    // Another agent already has number 1 and even shares the opaque session ID.
+    let agents = &state.agents;
+    agents.upsert_working(AgentKind::Claude, sid, None, None);
+    let mut report = Observation {
+        turn_id: Some("first".into()),
+        tool_started: true,
+        subagent: true,
+        ..Default::default()
+    };
+    assert!(agents.with_codex_poll(sid, &report, |_, _| ()).is_none());
+    assert_eq!(agents.codex_read_seq(sid), None);
+    report.subagent = false;
+    let (outcome, first) = agents
+        .with_codex_poll(sid, &report, |turn, display| {
+            (state.interject.poll_for_turn(sid, turn), display)
+        })
+        .unwrap();
+    let PollOutcome::Message {
+        delivery,
+        receipt_channels,
+    } = outcome
+    else {
+        panic!("the first tool must receive the restored input")
+    };
+    assert!(state.interject.checkpoint_hook(sid, &delivery));
+    let receipts = delivery.read_receipts(receipt_channels);
+    drop(delivery);
+    state.interject.persist();
+    // Complete the read before either tool has finished its optional metadata lookup.
+    let latest = agents
+        .with_codex_poll(sid, &report, |_, display| display)
+        .unwrap();
+    assert_eq!(first.strong_count(), 0);
+    let sent = Mutex::new(Vec::new());
+    let active = state.active.load(Ordering::SeqCst);
+    let read = read_receipts(
+        &state,
+        sid,
+        receipts,
+        Vec::new(),
+        async |channel: &str, to: &AppConfig, text: &str| {
+            assert_eq!(channel, "feishu");
+            assert_eq!(to.channels.feishu.open_id, "sender");
+            sent.lock().unwrap().push(text.to_owned());
+            Ok(())
+        },
+    );
+    assert_eq!(state.active.load(Ordering::SeqCst), active + 1);
+    read.await;
+    assert_eq!(state.active.load(Ordering::SeqCst), active);
+    let expected =
+        crate::i18n::tr(Lang::current(), "autoChannel.msgReadReceipt").replace("{id}", "2");
+    assert_eq!(*sent.lock().unwrap(), [expected]);
+    assert_eq!(agents.codex_read_seq(sid), Some(2));
+    assert!(agents.begin_codex_check(sid).is_none());
+    assert!(!agents.knows_session(AgentKind::Codex, sid));
+
+    agents.upsert_working(AgentKind::Claude, "other", None, None);
+    assert!(
+        agents
+            .apply_observed_after_poll(
+                AgentKind::Codex,
+                LifecycleEvent::Activity,
+                sid,
+                None,
+                None,
+                0,
+                Some(&report),
+                Some(&latest),
+            )
+            .accepted
+    );
+    let rows = agents.snapshot();
+    assert_eq!(
+        crate::autochannel::find_by_seq(&rows, 2).unwrap()["kind"],
+        "codex"
+    );
+    assert_eq!(
+        crate::autochannel::find_by_seq(&rows, 3).unwrap()["sessionId"],
+        "other"
+    );
 }
 
 #[cfg(all(test, target_os = "macos"))]

@@ -8,6 +8,7 @@ use super::RenderOutcome;
 use crate::channels::{Channel, Interruption};
 use crate::i18n::{self, Lang};
 use crate::models::{AskRequest, ChannelAction, ChannelResult, Interjection};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -31,9 +32,18 @@ pub(crate) struct HistoryBinding {
 /// can carry them (spec agent-notes D19).
 pub(crate) trait PendingInterjectionSource: Send + Sync {
     /// Reserve the queued messages against concurrent hooks for the lifetime of this answer.
-    fn snapshot(&self, owner: std::sync::Weak<()>) -> Vec<(String, Interjection)>;
-    /// Prepare only the entries in this decision, including a restored decision.
-    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String], request_id: &str) -> bool;
+    fn snapshot(
+        &self,
+        owner: std::sync::Weak<()>,
+        saved_ids: Option<&[String]>,
+    ) -> crate::agents::interject::AnswerSnapshot;
+    /// Checkpoint the numbered entries claimed by this decision.
+    fn prepare(
+        &self,
+        owner: &std::sync::Weak<()>,
+        numbered_ids: &[String],
+        request_id: &str,
+    ) -> bool;
     fn abandon(&self, owner: &std::sync::Weak<()>);
     /// Drops the entries whose answer has been delivered; later arrivals stay queued.
     fn remove_delivered(&self, ids: &[String]);
@@ -107,8 +117,56 @@ struct Inner {
 struct AcceptedAnswer {
     result: ChannelResult,
     interjection_ids: Vec<String>,
+    numbered_ids: Vec<String>,
     interjection_guard: Arc<()>,
     note_reply: Option<crate::history::NoteReply>,
+}
+
+/// Keep hooks out until the terminal answer and its delivery evidence commit together.
+pub(crate) struct RenderedInterjections {
+    pub ids: Vec<String>,
+    source: Arc<dyn PendingInterjectionSource>,
+    guard: Arc<()>,
+}
+
+impl RenderedInterjections {
+    pub fn finish(self, delivered: bool) {
+        if delivered {
+            self.source.remove_delivered(&self.ids);
+        } else {
+            self.source.abandon(&Arc::downgrade(&self.guard));
+        }
+    }
+}
+
+struct SavedInterjections {
+    ids: Vec<String>,
+    numbered_ids: HashSet<String>,
+}
+
+impl SavedInterjections {
+    fn restore(
+        self,
+        saved: Vec<Interjection>,
+        entries: Vec<(String, Interjection)>,
+    ) -> (Vec<String>, Vec<Interjection>) {
+        // A hook may already have taken the message, or the one recovery attempt
+        // may have been spent. Only the current queue can supply a numbered item
+        // and determine whether it needs a warning.
+        let mut pending: HashMap<_, _> = entries.into_iter().collect();
+        self.ids
+            .into_iter()
+            .zip(saved)
+            .filter_map(|(id, prior)| {
+                let item = match pending.remove(&id) {
+                    Some(current) => current,
+                    None if self.numbered_ids.contains(&id) => return None,
+                    None => prior,
+                };
+                Some((id, item))
+            })
+            .unzip()
+    }
 }
 
 impl Coordinator {
@@ -388,25 +446,57 @@ impl Coordinator {
             serde_json::from_value(decision["winnerDevice"].clone())?;
         self.mac_winner
             .store(decision["macWinner"] == true, Ordering::SeqCst);
-        let result = serde_json::from_value(decision["answer"].clone())?;
+        let result: ChannelResult = serde_json::from_value(decision["answer"].clone())?;
         let directive = serde_json::from_value(decision["directive"].clone())?;
-        let ids = decision
+        let mut ids: Vec<String> = decision
             .get("interjection_ids")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .unwrap_or_default();
+        let numbered_ids = match decision.get("numbered_interjection_ids") {
+            Some(ids) => serde_json::from_value(ids.clone())?,
+            // A previous version did not record the origin of plain Codex text.
+            // Preserve attachments and note replies. Never recreate a missing
+            // possible numbered entry from its text alone.
+            None if cfg!(target_os = "macos")
+                && matches!(&saved.request.task, crate::daemon::recovery::Task::Ask(task)
+                    if task.agent_kind.as_deref() == Some("codex")) =>
+            {
+                ids.iter()
+                    .zip(&result.interjections)
+                    .filter(|(id, item)| {
+                        !id.starts_with("legacy-")
+                            && item.attachments.is_empty()
+                            && item.in_reply_to.is_none()
+                            && item.annotations.is_empty()
+                    })
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            }
+            None => HashSet::new(),
+        };
+        // Do not reserve unread input during channel finalization for a dead caller.
+        if !numbered_ids.is_empty() && !context.has_waiting_call() {
+            ids.clear();
+        }
         let note_reply = decision
             .get("note_reply")
             .map(|value| serde_json::from_value(value.clone()))
             .transpose()?
             .flatten();
-        Ok(self.try_submit_inner(result, Some(ids), None, directive, note_reply))
+        Ok(self.try_submit_inner(
+            result,
+            Some(SavedInterjections { ids, numbered_ids }),
+            None,
+            directive,
+            note_reply,
+        ))
     }
 
     fn try_submit_inner(
         self: &Arc<Self>,
         mut result: ChannelResult,
-        restored_interjection_ids: Option<Vec<String>>,
+        restored: Option<SavedInterjections>,
         receipt: Option<&crate::daemon::recovery::Receipt>,
         directive: Option<crate::daemon::away::Directive>,
         note_reply: Option<crate::history::NoteReply>,
@@ -416,7 +506,7 @@ impl Coordinator {
             return false;
         }
         let request = { self.inner.lock().unwrap().request.clone() };
-        let persisted = restored_interjection_ids.is_some();
+        let persisted = restored.is_some();
         let operation = if let Some(context) = &request.recovery {
             let Some(operation) = context.operation() else {
                 return false;
@@ -451,22 +541,24 @@ impl Coordinator {
             notes_allowed,
             result.annotations.len(),
         );
-        let mut interjection_ids = restored_interjection_ids.unwrap_or_default();
-        if !persisted || result.action != ChannelAction::Send || request.recovery.is_none() {
-            result.interjections.clear();
-        }
+        let saved = std::mem::take(&mut result.interjections);
+        let mut interjection_ids = Vec::new();
+        let mut numbered_ids = Vec::new();
         let interjection_guard = Arc::new(());
         if let Some(source) = self.interjection_source.get().filter(|_| {
             request.recovery.is_some()
                 && result.action == ChannelAction::Send
-                && (!persisted || !interjection_ids.is_empty())
+                && restored.as_ref().is_none_or(|batch| !batch.ids.is_empty())
         }) {
-            // A restored answer also excludes hooks during finalization, but carries only
-            // the messages in its saved decision. Later arrivals stay in the queue.
-            let snapshot = source.snapshot(Arc::downgrade(&interjection_guard));
-            if !persisted {
-                (interjection_ids, result.interjections) = snapshot.into_iter().unzip();
-            }
+            let snapshot = source.snapshot(
+                Arc::downgrade(&interjection_guard),
+                restored.as_ref().map(|batch| batch.ids.as_slice()),
+            );
+            numbered_ids = snapshot.numbered_ids;
+            (interjection_ids, result.interjections) = match restored {
+                Some(batch) => batch.restore(saved, snapshot.entries),
+                None => snapshot.entries.into_iter().unzip(),
+            };
         }
         if let Some(context) = request.recovery.as_ref().filter(|_| !persisted) {
             let mut decision = serde_json::json!({
@@ -480,6 +572,8 @@ impl Coordinator {
             }
             if !interjection_ids.is_empty() {
                 decision["interjection_ids"] = serde_json::json!(interjection_ids);
+                // An empty subset distinguishes ordinary text from older untyped decisions.
+                decision["numbered_interjection_ids"] = serde_json::json!(numbered_ids);
             }
             if let Some(reply) = &note_reply {
                 decision["note_reply"] = serde_json::json!(reply);
@@ -535,6 +629,7 @@ impl Coordinator {
             *self.result.lock().unwrap() = Some(AcceptedAnswer {
                 result,
                 interjection_ids,
+                numbered_ids,
                 interjection_guard,
                 note_reply,
             });
@@ -672,6 +767,7 @@ impl Coordinator {
         let Some(AcceptedAnswer {
             mut result,
             interjection_ids,
+            numbered_ids,
             interjection_guard,
             note_reply,
         }) = result
@@ -696,10 +792,12 @@ impl Coordinator {
             .get()
             .filter(|_| !result.interjections.is_empty());
         if source.is_some_and(|source| {
-            request
-                .recovery
-                .as_ref()
-                .is_none_or(|ctx| !source.prepare(&owner, &interjection_ids, &ctx.id))
+            request.recovery.as_ref().is_none_or(|ctx| {
+                // Restoration also finalizes decisions whose original process has
+                // exited. Only a remaining caller can receive a queued instruction.
+                !numbered_ids.is_empty()
+                    && (!ctx.has_waiting_call() || !source.prepare(&owner, &numbered_ids, &ctx.id))
+            })
         }) {
             // The answer can still reach the caller. Leave the whole batch for a later reader.
             result.interjections.clear();
@@ -710,9 +808,14 @@ impl Coordinator {
         // A failed attachment write renders no answer, so leave its interjections queued.
         if let Some(source) = source.filter(|_| !result.interjections.is_empty()) {
             if outcome.exit_code == 0 {
-                source.remove_delivered(&interjection_ids);
-                if let Some(context) = &request.recovery {
-                    context.record_rendered_interjections(interjection_ids);
+                if numbered_ids.is_empty() {
+                    source.remove_delivered(&interjection_ids);
+                } else if let Some(context) = &request.recovery {
+                    context.record_rendered_interjections(RenderedInterjections {
+                        ids: interjection_ids,
+                        source: source.clone(),
+                        guard: interjection_guard,
+                    });
                 }
             } else {
                 source.abandon(&owner);

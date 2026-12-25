@@ -179,8 +179,8 @@ pub(crate) async fn inspect_threads<C: Copy>(
         match profiles.owner(sid) {
             Ok(owner) => {
                 let check = begin(sid);
-                let _ = preflight(&mut profiles.0[owner].0, sid, |status, finished| {
-                    observe(sid, check, status, finished);
+                let _ = preflight(&mut profiles.0[owner].0, sid, |status, turn_id| {
+                    observe(sid, check, status, turn_id);
                     Ok(())
                 })
                 .await;
@@ -253,8 +253,9 @@ async fn preflight(
             observe(ThreadState::Idle, Some(id))?;
             Ok(id.to_owned())
         }
-        Some((_, TurnState::InProgress)) => {
-            observe(ThreadState::Working, None)?;
+        Some((id, TurnState::InProgress)) => {
+            // A local turn can start after the idle read but before its hooks arrive.
+            observe(ThreadState::Working, Some(id))?;
             Err(SubmitOutcome::Working)
         }
         None => Err(SubmitOutcome::Rejected),
@@ -316,8 +317,8 @@ pub(crate) async fn submit_idle<C: Copy>(
     let (mut server, _) = profiles.0.swap_remove(index);
     drop(profiles);
     let check = begin();
-    let previous = preflight(&mut server, sid, |status, finished| {
-        observe(check, status, finished)
+    let previous = preflight(&mut server, sid, |status, turn_id| {
+        observe(check, status, turn_id)
     })
     .await?;
     let body = prepare(check, body)?;
