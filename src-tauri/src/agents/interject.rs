@@ -8,9 +8,10 @@
 //! 交付语义（D3）：hook poll 时「有消息 → 原子出队（并发只交付一个）；composer 打开 → 挂起等待；
 //! 都没有 → 立即放行」。提交时若有等待中的 hook，**只有一个**拿到消息、其余放行。
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, Weak};
+use std::sync::{Arc, Mutex, Weak};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -51,16 +52,28 @@ struct InterjectEntry {
     feishu_owner: Option<String>,
     // An unnumbered append can arrive while a held hook or answer is writing.
     unscoped_feishu: bool,
+    // Set only when a previous daemon left a numbered handoff unresolved.
+    recovering: bool,
     text: String,
     attachments: Vec<FileAttachment>,
     reply: Option<InterjectReply>,
 }
 
+const RECOVERY_WARNING: &str = "[AskHuman recovery] The preceding instruction may already have been delivered. Check the original conversation, execution records and actual results first. Do not repeat completed work. Follow up on work in progress. If the outcome is unclear and repeating an action could have side effects, ask the user before acting.";
+
 impl InterjectEntry {
+    fn message(&self) -> Cow<'_, str> {
+        if self.recovering {
+            Cow::Owned(format!("{}\n{RECOVERY_WARNING}", self.text))
+        } else {
+            Cow::Borrowed(&self.text)
+        }
+    }
+
     fn interjection(&self) -> Interjection {
         Interjection {
             in_reply_to: self.reply.as_ref().map(|reply| reply.in_reply_to.clone()),
-            message: self.text.clone(),
+            message: self.message().into_owned(),
             annotations: self
                 .reply
                 .as_ref()
@@ -75,9 +88,9 @@ impl InterjectEntry {
 /// failed socket write restore text and attachments without collapsing append boundaries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InterjectDelivery {
-    entries: Vec<InterjectEntry>,
+    entries: Arc<Vec<InterjectEntry>>,
     // A later input must not overtake a batch while its writer can still restore it.
-    writing: std::sync::Arc<()>,
+    writing: Arc<()>,
     pub text: String,
     pub attachments: Vec<FileAttachment>,
 }
@@ -90,8 +103,8 @@ impl InterjectDelivery {
             .flat_map(|entry| entry.attachments.clone())
             .collect();
         Self {
-            entries,
-            writing: std::sync::Arc::new(()),
+            entries: Arc::new(entries),
+            writing: Arc::new(()),
             text,
             attachments,
         }
@@ -106,6 +119,10 @@ impl InterjectDelivery {
             .iter()
             .map(InterjectEntry::interjection)
             .collect()
+    }
+
+    pub(crate) fn has_numbered_feishu(&self) -> bool {
+        self.entries.iter().any(|item| item.feishu_owner.is_some())
     }
 
     /// Note replies are checkpointed before transfer to a waiting hook.
@@ -190,6 +207,10 @@ fn turn_expired(turn: Option<&Weak<()>>) -> bool {
 #[derive(Default)]
 struct Entry {
     writing: Weak<()>,
+    // A poll has already removed its batch. Other queue saves must still see
+    // the numbered entries while the hook is preparing or writing its frame.
+    hook: Weak<Vec<InterjectEntry>>,
+    handoff: HashSet<String>,
     /// 待送达条目（弹窗提交＝整体覆盖；IM `/msg`＝追加；消费时按空行拼接一次性送达）。
     entries: Vec<InterjectEntry>,
     /// 待「已阅读」回执的来源渠道（去重，spec agent-interject D9 追加）：仅 IM `/msg` **排队**
@@ -216,7 +237,9 @@ impl Entry {
 
     fn track(&mut self, entries: Vec<InterjectEntry>) -> InterjectDelivery {
         let batch = InterjectDelivery::from_entries(entries);
-        self.writing = std::sync::Arc::downgrade(&batch.writing);
+        self.writing = Arc::downgrade(&batch.writing);
+        self.hook = Arc::downgrade(&batch.entries);
+        self.handoff.clear();
         batch
     }
 
@@ -245,6 +268,8 @@ impl Entry {
     fn finish_session(&mut self) -> bool {
         let had = !self.entries.is_empty() || self.writing.strong_count() != 0;
         self.writing = Weak::new();
+        self.hook = Weak::new();
+        self.handoff.clear();
         self.entries.clear();
         self.receipt_channels.clear();
         for w in self.waiters.drain(..) {
@@ -277,6 +302,8 @@ struct Persisted {
     // A null value marks Feishu input without a numbered sender binding.
     // An absent key must not inherit the channel of a different pending entry.
     feishu_owners: HashMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "HashSet::is_empty")]
+    uncertain_feishu: HashSet<String>,
     #[serde(default)]
     replies: HashMap<String, Vec<Option<InterjectReply>>>,
     /// session → 待「已阅读」回执的来源渠道。老文件无此字段 → 默认空（向后兼容，不动 `sessions` 格式）。
@@ -297,7 +324,13 @@ const JOIN_SEP: &str = "\n\n";
 fn join_text<'a>(entries: impl IntoIterator<Item = &'a InterjectEntry>) -> String {
     entries
         .into_iter()
-        .map(|entry| entry.text.trim())
+        .map(|entry| {
+            if entry.recovering {
+                entry.message()
+            } else {
+                Cow::Borrowed(entry.text.trim())
+            }
+        })
         .filter(|text| !text.is_empty())
         .collect::<Vec<_>>()
         .join(JOIN_SEP)
@@ -383,6 +416,8 @@ impl InterjectStore {
                             .unwrap_or_else(|| legacy_id(&sid, index, &text, &attachments));
                         InterjectEntry {
                             feishu_owner: parsed.feishu_owners.get(&id).cloned().flatten(),
+                            recovering: parsed.uncertain_feishu.contains(&id)
+                                && matches!(parsed.feishu_owners.get(&id), Some(Some(_))),
                             unscoped_feishu: matches!(parsed.feishu_owners.get(&id), Some(None)),
                             id,
                             text,
@@ -434,65 +469,125 @@ impl InterjectStore {
     }
 
     fn snapshot_for_disk(map: &HashMap<String, Entry>) -> Persisted {
-        Persisted {
-            feishu_owners: map
-                .values()
-                .flat_map(|e| &e.entries)
-                .filter(|item| item.feishu_owner.is_some() || item.unscoped_feishu)
-                .map(|item| (item.id.clone(), item.feishu_owner.clone()))
-                .collect(),
-            sessions: map
+        let mut data = Persisted::default();
+        for (sid, entry) in map {
+            let hook = entry.hook.upgrade();
+            let numbered = hook
                 .iter()
-                .filter(|(_, e)| !e.entries.is_empty())
-                .map(|(k, e)| {
-                    (
-                        k.clone(),
-                        e.entries.iter().map(|entry| entry.text.clone()).collect(),
-                    )
-                })
-                .collect(),
-            attachments: map
-                .iter()
-                .filter(|(_, e)| {
-                    !e.entries.is_empty()
-                        && e.entries.iter().any(|entry| !entry.attachments.is_empty())
-                })
-                .map(|(k, e)| {
-                    (
-                        k.clone(),
-                        e.entries
-                            .iter()
-                            .map(|entry| entry.attachments.clone())
-                            .collect(),
-                    )
-                })
-                .collect(),
-            receipt_channels: map
-                .iter()
-                .filter(|(_, e)| !e.entries.is_empty() && !e.receipt_channels.is_empty())
-                .map(|(k, e)| (k.clone(), e.receipt_channels.clone()))
-                .collect(),
-            ids: map
-                .iter()
-                .filter(|(_, e)| !e.entries.is_empty())
-                .map(|(k, e)| {
-                    (
-                        k.clone(),
-                        e.entries.iter().map(|entry| entry.id.clone()).collect(),
-                    )
-                })
-                .collect(),
-            replies: map
-                .iter()
-                .filter(|(_, e)| e.entries.iter().any(|entry| entry.reply.is_some()))
-                .map(|(k, e)| {
-                    (
-                        k.clone(),
-                        e.entries.iter().map(|entry| entry.reply.clone()).collect(),
-                    )
-                })
-                .collect(),
+                .flat_map(|batch| batch.iter())
+                .filter(|e| e.feishu_owner.is_some());
+            let mut spent_recovery = false;
+            let mut items = Vec::new();
+            let mut channels = entry.receipt_channels.clone();
+            for item in numbered.chain(&entry.entries) {
+                let handing_off = entry.handoff.contains(&item.id);
+                if handing_off && item.recovering {
+                    // Spend the single recovery allowance before handing it off again.
+                    spent_recovery = true;
+                    continue;
+                }
+                if item.feishu_owner.is_some() || item.unscoped_feishu {
+                    data.feishu_owners
+                        .insert(item.id.clone(), item.feishu_owner.clone());
+                    if !channels.iter().any(|ch| ch == "feishu") {
+                        channels.push("feishu".into());
+                    }
+                }
+                if item.recovering || handing_off {
+                    data.uncertain_feishu.insert(item.id.clone());
+                }
+                items.push(item);
+            }
+            if items.is_empty() {
+                continue;
+            }
+            data.sessions
+                .insert(sid.clone(), items.iter().map(|e| e.text.clone()).collect());
+            data.ids
+                .insert(sid.clone(), items.iter().map(|e| e.id.clone()).collect());
+            if items.iter().any(|e| !e.attachments.is_empty()) {
+                data.attachments.insert(
+                    sid.clone(),
+                    items.iter().map(|e| e.attachments.clone()).collect(),
+                );
+            }
+            if items.iter().any(|e| e.reply.is_some()) {
+                data.replies
+                    .insert(sid.clone(), items.iter().map(|e| e.reply.clone()).collect());
+            }
+            if spent_recovery
+                && !items
+                    .iter()
+                    .any(|e| e.feishu_owner.is_some() || e.unscoped_feishu)
+            {
+                channels.retain(|channel| channel != "feishu");
+            }
+            if !channels.is_empty() {
+                data.receipt_channels.insert(sid.clone(), channels);
+            }
         }
+        data
+    }
+
+    /// A working handoff can be interrupted between writing the frame and
+    /// persisting consumption. Never write numbered input without a checkpoint.
+    pub(crate) fn checkpoint_hook(&self, sid: &str, delivery: &InterjectDelivery) -> bool {
+        let ids = delivery
+            .entries
+            .iter()
+            .filter(|e| e.feishu_owner.is_some())
+            .map(|e| e.id.clone())
+            .collect::<HashSet<_>>();
+        if ids.is_empty() {
+            return true;
+        }
+        self.checkpoint_handoff(sid, &Arc::downgrade(&delivery.writing), ids)
+    }
+
+    pub(crate) fn checkpoint_answer(&self, sid: &str, owner: &Weak<()>, ids: &[String]) -> bool {
+        let numbered = {
+            let map = self.inner.lock().unwrap();
+            let Some(entry) = map.get(sid) else {
+                return true;
+            };
+            entry
+                .entries
+                .iter()
+                .filter(|e| e.feishu_owner.is_some() && ids.contains(&e.id))
+                .map(|e| e.id.clone())
+                .collect::<HashSet<_>>()
+        };
+        numbered.is_empty() || self.checkpoint_handoff(sid, owner, numbered)
+    }
+
+    fn checkpoint_handoff(&self, sid: &str, owner: &Weak<()>, ids: HashSet<String>) -> bool {
+        let _persist = self.persist_lock.lock().unwrap();
+        let data = {
+            let mut map = self.inner.lock().unwrap();
+            let Some(entry) = map.get_mut(sid).filter(|e| e.writing.ptr_eq(owner)) else {
+                return false;
+            };
+            entry.handoff = ids;
+            Self::snapshot_for_disk(&map)
+        };
+        if let Err(error) = Self::write_snapshot(&self.path, &data) {
+            self.clear_handoff(sid, owner);
+            eprintln!("askhuman: cannot checkpoint numbered interjections: {error}");
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn clear_handoff(&self, sid: &str, owner: &Weak<()>) -> bool {
+        let mut map = self.inner.lock().unwrap();
+        if let Some(entry) = map
+            .get_mut(sid)
+            .filter(|e| e.writing.ptr_eq(owner) && !e.handoff.is_empty())
+        {
+            entry.handoff.clear();
+            return true;
+        }
+        false
     }
 
     fn write_snapshot(path: &Path, data: &Persisted) -> anyhow::Result<()> {
@@ -520,6 +615,7 @@ impl InterjectStore {
                 id: uuid::Uuid::new_v4().to_string(),
                 feishu_owner: None,
                 unscoped_feishu: false,
+                recovering: false,
                 text: text.to_string(),
                 attachments,
                 reply: None,
@@ -561,6 +657,7 @@ impl InterjectStore {
                 id: uuid::Uuid::new_v4().to_string(),
                 feishu_owner: None,
                 unscoped_feishu: false,
+                recovering: false,
                 text: text.to_owned(),
                 attachments: normalize_attachments(attachments),
                 reply: Some(reply),
@@ -597,6 +694,7 @@ impl InterjectStore {
             reply: None,
             feishu_owner: Some(owner.to_owned()),
             unscoped_feishu: false,
+            recovering: false,
         });
         if !e.receipt_channels.iter().any(|ch| ch == "feishu") {
             e.receipt_channels.push("feishu".to_owned());
@@ -684,6 +782,8 @@ impl InterjectStore {
             return Err(());
         }
         let delivery = e.take_delivery();
+        // Idle submission has its own durable removal and no recovery attempt.
+        e.hook = Weak::new();
         let receipts = std::mem::take(&mut e.receipt_channels);
         let snapshot = Self::snapshot_for_disk(&map);
         drop(map);
@@ -718,6 +818,7 @@ impl InterjectStore {
             id: uuid::Uuid::new_v4().to_string(),
             feishu_owner: None,
             unscoped_feishu: receipt_channel == Some("feishu"),
+            recovering: false,
             text: text.to_string(),
             attachments,
             reply,
@@ -822,6 +923,7 @@ impl InterjectStore {
             return Vec::new();
         }
         entry.writing = owner;
+        entry.handoff.clear();
         entry.snapshot()
     }
 
@@ -996,7 +1098,9 @@ impl InterjectStore {
             return;
         }
         entry.writing = Weak::new();
-        let mut restored = delivery.entries;
+        entry.hook = Weak::new();
+        entry.handoff.clear();
+        let mut restored = Arc::unwrap_or_clone(delivery.entries);
         restored.append(&mut entry.entries);
         entry.entries = restored;
         let queued_channels = std::mem::take(&mut entry.receipt_channels);
@@ -1041,7 +1145,97 @@ impl InterjectStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn interrupted_numbered_handoff_warns_once_without_changing_later_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = InterjectStore::at(path.clone());
+        queue.append_feishu("s", "first", "owner");
+        queue.persist();
+        let PollOutcome::Message { delivery, .. } = queue.poll("s") else {
+            panic!()
+        };
+        // A concurrent save before the writer starts must retain ordinary unread text.
+        queue.persist();
+        assert_eq!(InterjectStore::load_from(&path).queued_text("s"), "first");
+        assert!(queue.checkpoint_hook("s", &delivery));
+        assert_eq!(delivery.text, "first");
+        queue.append_feishu("s", "second", "owner");
+        queue.persist();
+        let restarted = InterjectStore::load_from(&path);
+        assert!(restarted.take_idle_feishu("s", "other").is_err());
+        let PollOutcome::Message {
+            delivery: retry,
+            receipt_channels,
+        } = restarted.poll("s")
+        else {
+            panic!()
+        };
+        assert_eq!(receipt_channels, ["feishu"]);
+        assert_eq!(
+            retry.interjections()[0].message,
+            format!("first\n{RECOVERY_WARNING}")
+        );
+        assert_eq!(retry.interjections()[1].message, "second");
+        assert_eq!(
+            InterjectStore::merge_text(&retry, "next\nline"),
+            format!("first\n{RECOVERY_WARNING}\n\nsecond\n\nnext\nline")
+        );
+        assert!(restarted.checkpoint_hook("s", &retry));
+        let twice = InterjectStore::load_from(&path);
+        let last = twice.take_idle_feishu("s", "owner").unwrap().unwrap();
+        assert_eq!(last.text, format!("second\n{RECOVERY_WARNING}"));
+        assert_eq!(InterjectStore::load_from(&path).pending_count("s"), 0);
+        // A definite write failure preserves the original retry budget and queue order.
+        restarted.requeue_front("s", retry, receipt_channels);
+        restarted.persist();
+        let restored = InterjectStore::load_from(&path);
+        let batch = restored.take_idle_feishu("s", "owner").unwrap().unwrap();
+        assert_eq!(batch.text, format!("first\n{RECOVERY_WARNING}\n\nsecond"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn answer_checkpoint_covers_only_saved_ids_and_preserves_later_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = InterjectStore::at(path.clone());
+        queue.append_feishu("s", "first", "owner");
+        let guard = Arc::new(());
+        let owner = Arc::downgrade(&guard);
+        let first = queue.snapshot_for_answer("s", owner.clone());
+        let ids = [first[0].0.clone()];
+        queue.append("s", "later", vec![], Some("slack"));
+        assert!(queue.checkpoint_answer("s", &owner, &ids));
+        assert!(queue.clear_handoff("s", &owner));
+        queue.persist();
+        let unread = InterjectStore::load_from(&path);
+        assert_eq!(unread.queued_text("s"), "first\n\nlater");
+
+        assert!(queue.checkpoint_answer("s", &owner, &ids));
+        queue.persist();
+        queue.remove_delivered("s", &ids).unwrap();
+        // Simulate an interruption or a failed save after successful rendering.
+        let restarted = InterjectStore::load_from(&path);
+        let restored = restarted.snapshot_for_answer("s", owner.clone());
+        assert_eq!(restored[0].0, ids[0]);
+        assert_eq!(restored[0].1.message, format!("first\n{RECOVERY_WARNING}"));
+        assert_eq!(restored[1].1.message, "later");
+        assert!(restarted.checkpoint_answer("s", &owner, &ids));
+        restarted.persist();
+        let twice = InterjectStore::load_from(&path);
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = twice.poll("s")
+        else {
+            panic!()
+        };
+        assert_eq!(delivery.text, "later");
+        assert_eq!(receipt_channels, ["slack"]);
+    }
 
     #[test]
     fn note_reply_is_not_published_when_its_queue_checkpoint_fails() {

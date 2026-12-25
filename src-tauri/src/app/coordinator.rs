@@ -32,6 +32,9 @@ pub(crate) struct HistoryBinding {
 pub(crate) trait PendingInterjectionSource: Send + Sync {
     /// Reserve the queued messages against concurrent hooks for the lifetime of this answer.
     fn snapshot(&self, owner: std::sync::Weak<()>) -> Vec<(String, Interjection)>;
+    /// Prepare only the entries in this decision, including a restored decision.
+    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String]) -> bool;
+    fn abandon(&self, owner: &std::sync::Weak<()>);
     /// Drops the entries whose answer has been delivered; later arrivals stay queued.
     fn remove_delivered(&self, ids: &[String]);
 }
@@ -669,7 +672,7 @@ impl Coordinator {
         let Some(AcceptedAnswer {
             mut result,
             interjection_ids,
-            interjection_guard: _interjection_guard,
+            interjection_guard,
             note_reply,
         }) = result
         else {
@@ -687,13 +690,24 @@ impl Coordinator {
                 return;
             }
         }
+        let owner = Arc::downgrade(&interjection_guard);
+        let source = self
+            .interjection_source
+            .get()
+            .filter(|_| !result.interjections.is_empty());
+        if source.is_some_and(|source| !source.prepare(&owner, &interjection_ids)) {
+            // The answer can still reach the caller. Leave the whole batch for a later reader.
+            result.interjections.clear();
+        }
         // Render once (images and annotated PNG copies are written once) and record history.
         let (outcome, image_paths, materialized_attachments) =
             super::render_result(&request, &result, Some(&self.project), self.lang);
         // A failed attachment write renders no answer, so leave its interjections queued.
-        if outcome.exit_code == 0 && !result.interjections.is_empty() {
-            if let Some(source) = self.interjection_source.get() {
+        if let Some(source) = source.filter(|_| !result.interjections.is_empty()) {
+            if outcome.exit_code == 0 {
                 source.remove_delivered(&interjection_ids);
+            } else {
+                source.abandon(&owner);
             }
         }
         // Record reply history before waking the CLI so an immediate `--show-last` sees the

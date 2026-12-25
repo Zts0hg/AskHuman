@@ -533,7 +533,7 @@ async fn answer_interject_hold(
 ) {
     use crate::ipc::InterjectAction;
 
-    let (action, delivery, written): (_, _, Option<oneshot::Sender<()>>) = match outcome {
+    let (mut action, mut delivery, written): (_, _, Option<oneshot::Sender<()>>) = match outcome {
         WaitOutcome::Message(delivery) => (InterjectAction::Message, Some(delivery), None),
         WaitOutcome::Skip => (InterjectAction::Skip, None, None),
         WaitOutcome::Release => (InterjectAction::Release, None, None),
@@ -548,6 +548,20 @@ async fn answer_interject_hold(
             }
         }
     };
+    let restore = |batch| {
+        let channels = if written.is_some() {
+            vec!["feishu".into()]
+        } else {
+            Vec::new()
+        };
+        restore_held_interjection(state, session_id, batch, channels);
+    };
+    if let Some(batch) =
+        delivery.take_if(|batch| !state.interject.checkpoint_hook(session_id, batch))
+    {
+        restore(batch);
+        action = InterjectAction::Release;
+    }
     let frame = ServerMsg::InterjectDecision {
         control: None,
         action,
@@ -567,19 +581,15 @@ async fn answer_interject_hold(
     let result = ipc::write_msg(w, &frame).await;
     let Some(delivery) = delivery else { return };
     if result.is_err() {
-        let channels = if written.is_some() {
-            vec!["feishu".into()]
-        } else {
-            Vec::new()
-        };
-        restore_held_interjection(state, session_id, delivery, channels);
+        restore(delivery);
     } else if let Some(written) = written {
         // The sender reports immediate delivery. Only queued messages get a read receipt.
+        drop(delivery);
         state.interject.persist();
         broadcast_agents_state(state);
-        drop(delivery);
         let _ = written.send(());
-    } else if delivery.has_note_reply() {
+    } else if delivery.has_note_reply() || delivery.has_numbered_feishu() {
+        drop(delivery);
         state.interject.persist();
     }
 }
@@ -680,6 +690,49 @@ mod hold_tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn failed_numbered_checkpoints_release_both_hooks_without_acknowledging() {
+        use crate::ipc::InterjectAction;
+        for held in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let path = dir.path().join("interject.json");
+            std::fs::create_dir(&path).unwrap();
+            let (hook, daemon) = duplex(4096);
+            let mut writer: Writer = Box::new(daemon);
+            let expected = if held {
+                state.interject.composer_opened("s");
+                let PollOutcome::Hold(mut rx) = state.interject.poll("s") else {
+                    panic!()
+                };
+                let (_, written) = state.interject.append_feishu("s", "first", "owner");
+                answer_interject_hold(&state, "s", &mut writer, rx.try_recv().unwrap()).await;
+                assert!(written.unwrap().await.is_err());
+                InterjectAction::Release
+            } else {
+                state.interject.append_feishu("s", "first", "owner");
+                assert!(answer_interject_poll(&state, &mut writer, "s")
+                    .await
+                    .is_none());
+                InterjectAction::None
+            };
+            assert!(matches!(
+                ipc::read_msg(&mut BufReader::new(hook)).await.unwrap(),
+                Some(ServerMsg::InterjectDecision { action, text, interjections, .. })
+                    if action == expected && text.is_empty() && interjections.is_empty()
+            ));
+            assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+            std::fs::remove_dir(&path).unwrap();
+            state.interject.persist();
+            let batch = InterjectStore::load_from(&path)
+                .take_idle_feishu("s", "owner")
+                .unwrap()
+                .unwrap();
+            assert_eq!(batch.text, "first");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn held_feishu_acknowledges_only_a_complete_second_frame() {
         use crate::ipc::InterjectAction;
         use tokio::io::AsyncWriteExt;
@@ -714,6 +767,10 @@ mod hold_tests {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending());
             assert_eq!(state.interject.pending_count("s"), 0);
+            let pending = InterjectStore::load_from(&dir.path().join("interject.json"));
+            assert!(pending
+                .queued_text("s")
+                .starts_with("first\n[AskHuman recovery]"));
             assert_eq!(written.try_recv(), Err(TryRecvError::Empty));
             if disconnect {
                 state.interject.append("s", "next", vec![], Some("slack"));

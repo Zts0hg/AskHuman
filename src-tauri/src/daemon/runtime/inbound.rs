@@ -38,6 +38,21 @@ fn status_pages(
         .collect()
 }
 
+// Replacing a listener can also change the recipient or the credentials of a queued query.
+fn status_list_binding_current(state: &ServerState, channel_id: &str, config: &AppConfig) -> bool {
+    if !cfg!(target_os = "macos") || channel_id != "feishu" {
+        return true;
+    }
+    let bot = &config.channels.feishu;
+    let current = &state.config.lock().unwrap().channels.feishu;
+    bot.enabled
+        && current.enabled
+        && bot.app_id == current.app_id
+        && bot.app_secret == current.app_secret
+        && bot.base_url == current.base_url
+        && bot.open_id == current.open_id
+}
+
 async fn send_status_list(
     state: &Arc<ServerState>,
     channel_id: &str,
@@ -52,6 +67,9 @@ async fn send_status_list(
     let status_group = (cfg!(target_os = "macos") && channel_id == "feishu")
         .then(|| uuid::Uuid::new_v4().to_string());
     for (title, options) in pages {
+        if !status_list_binding_current(state, channel_id, config) {
+            return;
+        }
         // Each picker owns its button indices. Keep only the stable snapshot numbers for fallback.
         let numbers = paginated.then(|| options.iter().filter_map(|o| o.seq).collect::<Vec<_>>());
         if send_agent_picker(
@@ -80,6 +98,9 @@ async fn send_status_list(
         } else {
             crate::autochannel::status_text(snapshot, lang)
         };
+        if !status_list_binding_current(state, channel_id, config) {
+            return;
+        }
         let _ = reply_channel_text(channel_id, config, &text).await;
     }
 }
@@ -2356,8 +2377,23 @@ pub(super) async fn handle_inbound(
             }
         }
         Parsed::Command(Command::Status(sel)) => {
-            let Ok(_request) = state.begin_feishu_request(channel_id) else {
+            let Ok(request) = state.begin_feishu_request(channel_id) else {
                 return;
+            };
+            // Queue before activation or discovery can yield. Keep the guard through the
+            // last page (including text fallback), so an older list cannot evict a newer one.
+            let _order = if request.is_some() && sel.is_none() {
+                let order = state.inbound_listeners.feishu_status_list.lock().await;
+                let owner = config.channels.feishu.open_id.trim();
+                if owner.is_empty()
+                    || crate::channels::feishu::event_open_id(event) != owner
+                    || !status_list_binding_current(state, channel_id, &config)
+                {
+                    return;
+                }
+                Some(order)
+            } else {
+                None
             };
             // 状态查询是独立功能：始终响应。仅当开关开、且本次因 /status 切了活跃槽时附激活回执。
             let (switched, n) = if auto {
@@ -2382,7 +2418,7 @@ pub(super) async fn handle_inbound(
                 // /status（无参）：切槽回执（若有）作独立文本，随后推「选择要查看的 Agent」单选卡；
                 // 无 agent / 非飞书 → 回既有工作中/空闲文本列表兜底。
                 None => {
-                    if switched {
+                    if switched && status_list_binding_current(state, channel_id, &config) {
                         let _ = reply_channel_text(
                             channel_id,
                             &config,
@@ -3575,16 +3611,33 @@ mod status_page_tests {
         messages: &mut Vec<(String, Value)>,
         response_override: Option<(usize, &Value)>,
     ) {
+        with_fake_feishu(state, messages, response_override, async {
+            let config = state.config_snapshot();
+            send_status_list(state, "feishu", &config, snapshot, Lang::Zh).await;
+        })
+        .await;
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn with_fake_feishu(
+        state: &ServerState,
+        messages: &mut Vec<(String, Value)>,
+        response_override: Option<(usize, &Value)>,
+        send: impl std::future::Future<Output = ()>,
+    ) {
         use tokio::io::AsyncWriteExt;
         use tokio::net::TcpListener;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let mut config = AppConfig::default();
+        let mut config = state.config_snapshot();
+        config.channels.auto_activation = false;
         let feishu = &mut config.channels.feishu;
+        feishu.enabled = true;
         feishu.base_url = format!("http://{}", listener.local_addr().unwrap());
         feishu.app_id = "status-pages".into();
         feishu.app_secret = "test".into();
         feishu.open_id = "test-owner".into();
+        *state.config.lock().unwrap() = config;
 
         let serve = async {
             loop {
@@ -3612,7 +3665,7 @@ mod status_page_tests {
             }
         };
         tokio::select! {
-            _ = send_status_list(state, "feishu", &config, snapshot, Lang::Zh) => {},
+            _ = send => {},
             _ = serve => unreachable!(),
         }
     }
@@ -3680,6 +3733,108 @@ mod status_page_tests {
                 posted_ms: now_ms(),
             })
             .collect();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn status_event() -> Value {
+        json!({
+            "sender": {"sender_id": {"open_id": "test-owner"}},
+            "message": {"chat_type": "p2p", "message_type": "text", "content": r#"{"text":"/status"}"#}
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_stay_together_across_listener_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.active.store(0, Ordering::SeqCst);
+        seed_pending_inputs(&state, 19);
+        for i in 1..=21 {
+            state
+                .agents
+                .upsert_working(AgentKind::Claude, &format!("session-{i}"), None, None);
+        }
+        let mut messages = Vec::new();
+        with_fake_feishu(&state, &mut messages, None, async {
+            let event = status_event();
+            let query = || handle_inbound(&state, "feishu", Some("/status"), &event);
+            let listeners = &state.inbound_listeners;
+            let old = listeners.claim("feishu").unwrap();
+            let mut first = Box::pin(query());
+            // Stop polling the original request as soon as the first page registers.
+            tokio::select! {
+                biased;
+                _ = state.select.route_refresh.notified() => {},
+                _ = &mut first => panic!("list finished before the first page registered"),
+            }
+            assert_eq!(state.select.pickers.lock().unwrap().len(), 20);
+            assert!(listeners.feishu_status_list.try_lock().is_err());
+            stop_listener(&state, "feishu");
+            let _new = listeners.claim("feishu").unwrap();
+            let mut second = Box::pin(query());
+            assert!(!receipt_ready(second.as_mut()));
+            assert_eq!(state.active.load(Ordering::SeqCst), 2);
+            assert!(listeners.feishu_numbered.try_lock().is_ok());
+            // Moving the first row to the idle group must affect only the second snapshot.
+            assert!(state.agents.apply_event(
+                AgentKind::Claude,
+                LifecycleEvent::TurnEnd,
+                "session-1",
+                None,
+                None,
+                now_secs(),
+            ));
+            first.await;
+            listeners.release("feishu", &old);
+            // The second command has already queued for the permit.
+            assert!(listeners.feishu_status_list.try_lock().is_err());
+            assert_eq!(state.select.pickers.lock().unwrap().len(), 21);
+            second.await;
+            assert!(listeners.feishu_status_list.try_lock().is_ok());
+            assert_eq!(state.active.load(Ordering::SeqCst), 0);
+        })
+        .await;
+        assert_eq!(messages.len(), 4);
+        assert_status_buttons(&state, &messages, 3, &state.agents.snapshot());
+        let pickers = state.select.pickers.lock().unwrap();
+        assert_eq!(pickers.len(), 21);
+        assert_eq!(
+            pickers
+                .iter()
+                .filter(|p| p.kind == PickerKind::MsgCompose)
+                .count(),
+            19
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_pages_release_on_cancellation_and_recheck_waiting_queries() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.active.store(0, Ordering::SeqCst);
+        let mut messages = Vec::new();
+        with_fake_feishu(&state, &mut messages, None, async {
+            let event = status_event();
+            let query = || handle_inbound(&state, "feishu", Some("/status"), &event);
+            let order = &state.inbound_listeners.feishu_status_list;
+            let mut first = Box::pin(query());
+            assert!(!receipt_ready(first.as_mut()));
+            assert!(order.try_lock().is_err());
+            let mut waiting = Box::pin(query());
+            assert!(!receipt_ready(waiting.as_mut()));
+            assert_eq!(state.active.load(Ordering::SeqCst), 2);
+            state.config.lock().unwrap().channels.feishu.open_id = "other".into();
+            drop(first);
+            assert_eq!(state.active.load(Ordering::SeqCst), 1);
+            // A queued query must neither use the old recipient nor switch to the new one.
+            assert!(receipt_ready(waiting.as_mut()));
+            assert_eq!(state.active.load(Ordering::SeqCst), 0);
+            assert!(order.try_lock().is_ok());
+        })
+        .await;
+        assert!(messages.is_empty());
     }
 
     #[cfg(target_os = "macos")]
