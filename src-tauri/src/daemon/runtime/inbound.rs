@@ -3822,7 +3822,7 @@ mod status_page_tests {
             let mut first = Box::pin(query());
             assert!(!receipt_ready(first.as_mut()));
             assert!(order.try_lock().is_err());
-            let mut waiting = Box::pin(query());
+            let mut waiting = std::pin::pin!(query());
             assert!(!receipt_ready(waiting.as_mut()));
             assert_eq!(state.active.load(Ordering::SeqCst), 2);
             state.config.lock().unwrap().channels.feishu.open_id = "other".into();
