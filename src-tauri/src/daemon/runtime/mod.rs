@@ -2120,16 +2120,11 @@ impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections
             .unwrap_or_default()
     }
 
-    fn prepare(
-        &self,
-        owner: &std::sync::Weak<()>,
-        numbered_ids: &[String],
-        request_id: &str,
-    ) -> bool {
+    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String], request_id: &str) -> bool {
         self.state.upgrade().is_some_and(|state| {
             state
                 .interject
-                .checkpoint_answer(&self.session_id, owner, numbered_ids, request_id)
+                .checkpoint_answer(&self.session_id, owner, ids, request_id)
         })
     }
 
@@ -7742,24 +7737,24 @@ mod tests {
         state: &super::ServerState,
         context: &crate::daemon::recovery::RequestContext,
     ) {
-        let (ids, interjections): (Vec<_>, Vec<_>) =
-            state.interject.snapshot("session").into_iter().unzip();
+        let batch = state
+            .interject
+            .reserve_answer("session", std::sync::Weak::new(), None);
+        let (ids, interjections): (Vec<_>, Vec<_>) = batch.entries.into_iter().unzip();
         let answer = crate::models::ChannelResult {
             interjections,
             ..interject_answer()
         };
-        // Stop at the same durable boundary as a crash before queue removal.
-        assert!(context
-            .store
-            .decide(
-                &context.id,
-                &serde_json::json!({
-                    "answer": answer,
-                    "directive": null,
-                    "interjection_ids": ids,
-                })
-            )
-            .unwrap());
+        // Ordinary fixtures exercise decisions written before numbered input existed.
+        let mut decision = serde_json::json!({
+            "answer": answer,
+            "directive": null,
+            "interjection_ids": ids,
+        });
+        if !batch.numbered_ids.is_empty() {
+            decision["numbered_interjection_ids"] = serde_json::json!(batch.numbered_ids);
+        }
+        assert!(context.store.decide(&context.id, &decision).unwrap());
     }
 
     #[cfg(target_os = "macos")]
@@ -7831,12 +7826,12 @@ mod tests {
             state
                 .interject
                 .append("session", "attached", vec![attachment], None);
+            state.interject.append("session", "ordinary", vec![], None);
             if legacy {
                 save_answer_with_interjections(&state, &context);
                 assert!(state.interject.clear("session"));
                 state.interject.persist();
             } else {
-                state.interject.append("session", "ordinary", vec![], None);
                 let (coordinator, mut rx) =
                     interject_coordinator(&state, &task, Some(context.clone()));
                 assert!(coordinator.try_submit(interject_answer()));
@@ -7849,7 +7844,7 @@ mod tests {
             assert!(coordinator.restore_answer().unwrap());
             let answer = rx.recv().await.unwrap();
             assert!(answer.stdout.contains("/tmp/example.txt"));
-            assert_eq!(answer.stdout.contains("ordinary"), !legacy);
+            assert!(answer.stdout.contains("ordinary"));
         }
     }
 
@@ -7928,6 +7923,50 @@ mod tests {
                 usize::from(waiter && !interrupted_again)
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_committed_mixed_answer_cannot_replay_its_ordinary_companion() {
+        use crate::agents::interject::InterjectStore;
+        use crate::daemon::recovery::Outcome;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interject.json");
+        let mut task = interject_task(false);
+        task.agent_kind = Some("codex".into());
+        let context = interject_recovery(dir.path(), &task);
+        let state = super::test_state(dir.path());
+        state
+            .interject
+            .append_feishu("session", "numbered", "owner");
+        state.interject.append("session", "ordinary", vec![], None);
+        let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
+        assert!(coordinator.try_submit(interject_answer()));
+        state.interject.append("session", "later", vec![], None);
+        let answer = rx.recv().await.unwrap();
+        assert!(answer.stdout.contains("numbered"));
+        assert!(answer.stdout.contains("ordinary"));
+        assert!(!answer.stdout.contains("later"));
+        state.interject.persist();
+        let before_cleanup = std::fs::read(&path).unwrap();
+        context.finish(&Outcome::Ask(answer)).unwrap();
+        assert_eq!(
+            super::completed_interjections(&context.store, &context.id).len(),
+            2
+        );
+        drop((coordinator, state));
+
+        // Simulate interruption between committing the result and removing the queue entries.
+        std::fs::write(&path, before_cleanup).unwrap();
+        let restored = InterjectStore::load_reconciled(&path, |id| {
+            super::completed_interjections(&context.store, id)
+        });
+        assert_eq!(restored.queued_text("session"), "later");
+        assert_eq!(
+            InterjectStore::load_from(&path).queued_text("session"),
+            "later"
+        );
     }
 
     #[cfg(target_os = "macos")]
