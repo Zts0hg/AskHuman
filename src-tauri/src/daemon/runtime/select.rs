@@ -15,7 +15,7 @@ pub(super) fn register_picker(state: &Arc<ServerState>, entry: PickerEntry) {
         p.kind == PickerKind::MsgCompose
             || now.saturating_sub(p.created_at) < SELECT_PICKER_TTL_SECS
     });
-    // Feishu sends one /status response at a time. Other pickers can arrive between pages.
+    // InboundRegistry::feishu_status_list orders responses. Other pickers can arrive between pages.
     // Protect the latest successful response until its pages expire or a newer one arrives.
     let status_group = if cfg!(target_os = "macos") && entry.channel == "feishu" {
         std::iter::once(&entry)

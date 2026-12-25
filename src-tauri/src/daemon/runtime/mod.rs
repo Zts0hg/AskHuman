@@ -1067,6 +1067,8 @@ struct InboundRegistry {
     inner: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
     /// A replacement listener can start while its predecessor is still handling a command.
     feishu_numbered: tokio::sync::Mutex<()>,
+    /// Keep each status list together across listener replacements, independently of submissions.
+    feishu_status_list: tokio::sync::Mutex<()>,
 }
 
 impl InboundRegistry {
@@ -2088,6 +2090,22 @@ impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections
             .unwrap_or_default()
     }
 
+    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String]) -> bool {
+        self.state.upgrade().is_some_and(|state| {
+            state
+                .interject
+                .checkpoint_answer(&self.session_id, owner, ids)
+        })
+    }
+
+    fn abandon(&self, owner: &std::sync::Weak<()>) {
+        if let Some(state) = self.state.upgrade() {
+            if state.interject.clear_handoff(&self.session_id, owner) {
+                state.interject.persist();
+            }
+        }
+    }
+
     fn remove_delivered(&self, ids: &[String]) {
         if let Some(state) = self.state.upgrade() {
             let (receipts, pending) = take_with_receipts(&state, &self.session_id, || {
@@ -2156,6 +2174,14 @@ async fn answer_interject_batch(
             delivery,
             receipt_channels,
         } => {
+            if !state.interject.checkpoint_hook(session_id, &delivery) {
+                state
+                    .interject
+                    .requeue_front(session_id, delivery, receipt_channels);
+                state.interject.persist();
+                no_interjection(w).await;
+                return None;
+            }
             let delivered = ipc::write_msg(
                 w,
                 &ServerMsg::InterjectDecision {
@@ -2176,12 +2202,9 @@ async fn answer_interject_batch(
                 broadcast_agents_state(state);
                 return Some(Control::Closed);
             }
-            interjections_consumed(
-                state,
-                session_id,
-                delivery.read_receipts(receipt_channels),
-                pending,
-            );
+            let receipts = delivery.read_receipts(receipt_channels);
+            drop(delivery);
+            interjections_consumed(state, session_id, receipts, pending);
             None
         }
         PollOutcome::Hold(rx) => {
@@ -7690,6 +7713,31 @@ mod tests {
                 })
             )
             .unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_unwritable_handoff_keeps_numbered_input_out_of_the_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = super::test_state(dir.path());
+        let mut task = interject_task(false);
+        task.agent_kind = Some("codex".into());
+        let context = interject_recovery(dir.path(), &task);
+        let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context));
+        let path = dir.path().join("interject.json");
+        std::fs::create_dir(&path).unwrap();
+        state.interject.append_feishu("session", "first", "owner");
+        assert!(coordinator.try_submit(interject_answer()));
+        let answer = rx.recv().await.unwrap();
+        assert!(!answer.stdout.contains("first"));
+        assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        let batch = state
+            .interject
+            .take_idle_feishu("session", "owner")
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.text, "first");
     }
 
     #[cfg(target_os = "macos")]
