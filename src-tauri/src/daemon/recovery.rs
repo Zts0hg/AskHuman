@@ -1107,7 +1107,16 @@ impl Store {
         Ok(cancelled)
     }
 
+    #[cfg(test)]
     pub fn prune(&self, now: i64) -> Result<()> {
+        self.prune_except(now, &std::collections::HashSet::new())
+    }
+
+    pub fn prune_except(
+        &self,
+        now: i64,
+        retained: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction()?;
         // Older versions left consumers behind on replacement. Remove them before marking
@@ -1130,6 +1139,9 @@ impl Store {
             rows.collect::<rusqlite::Result<_>>()?
         };
         for id in ids {
+            if retained.contains(&id) {
+                continue;
+            }
             transaction.execute("DELETE FROM metadata WHERE key IN (SELECT 'consumer/'||id FROM calls WHERE request_id=?1)", [&id])?;
             transaction.execute("DELETE FROM calls WHERE request_id=?1", [&id])?;
             transaction.execute("DELETE FROM requests WHERE id=?1", [&id])?;

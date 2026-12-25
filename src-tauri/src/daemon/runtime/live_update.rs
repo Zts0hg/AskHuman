@@ -315,7 +315,7 @@ impl Runtime {
             }
             self.initialized.store(true, Ordering::SeqCst);
         }
-        self.maintain()?;
+        self.maintain(state)?;
         let saved_requests = self.store.requests()?;
         for (key, entry) in replay_entries(&saved_requests, now_ms()) {
             state.replay.lock().unwrap().put(&key, entry);
@@ -567,7 +567,7 @@ impl Runtime {
         }
     }
 
-    pub fn maintain(&self) -> Result<()> {
+    pub fn maintain(&self, state: &ServerState) -> Result<()> {
         if self.suspending.load(Ordering::SeqCst) {
             return Ok(());
         }
@@ -586,7 +586,8 @@ impl Runtime {
         let now = now_ms() as i64;
         let last = self.last_prune_ms.load(Ordering::Relaxed);
         if last == 0 || now.saturating_sub(last) >= PRUNE_INTERVAL_MS {
-            self.store.prune(now)?;
+            self.store
+                .prune_except(now, &state.interject.checkpointed_requests())?;
             self.last_prune_ms.store(now, Ordering::Relaxed);
         }
         Ok(())

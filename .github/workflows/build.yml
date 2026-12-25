@@ -8,21 +8,19 @@ permissions:
   contents: read
 
 env:
-  TEST_SHA: 'f9614c97d2dff1856ea569fdc8ba50d5eb6608d3'
-  TEST_TREE: '4c2f8036c418d8a3ed7c6eb67ea8684295eb29eb'
+  TEST_SHA: 'e9d670eeaf145fbcd6821009ad60ddda4193bd85'
+  TEST_TREE: '69b20c31b168c0d975aea1f23c6c1a4ca31e507a'
 
 jobs:
   verify:
     if: github.repository == 'Zts0hg/AskHuman' && github.ref == 'refs/heads/test/feishu-idle-codex-ci' && !github.event.deleted
     name: macOS arm64 / ${{ matrix.lane }}
-    runs-on: macos-15
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    runs-on: macos-26
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        lane: [rust, install]
+        lane: [rust, install, frontend]
     defaults:
       run:
         shell: bash

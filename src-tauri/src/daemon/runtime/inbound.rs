@@ -942,7 +942,7 @@ fn read_receipts(
     // moment the hook hands it off until Feishu responds or the task is dropped.
     let crate::agents::interject::ReadReceipts {
         channels,
-        feishu_owner,
+        feishu_owners,
     } = receipts;
     let feishu = channels
         .iter()
@@ -952,10 +952,10 @@ fn read_receipts(
     async move {
         let lang = Lang::current();
         #[cfg(target_os = "macos")]
-        let (snapshot, retired) = if feishu_owner.is_some() {
-            state.agents.feishu_snapshot()
-        } else {
+        let (snapshot, retired) = if feishu_owners.is_empty() {
             (state.agents.snapshot(), Vec::new())
+        } else {
+            state.agents.feishu_snapshot()
         };
         #[cfg(not(target_os = "macos"))]
         let (snapshot, retired): (_, Vec<serde_json::Value>) =
@@ -971,10 +971,13 @@ fn read_receipts(
         let read = async {
             if let Some(Ok(_request)) = feishu {
                 wait_for_queued(&mut pending).await;
-                // A changed binding must never receive the old account's receipt.
+                // A batch may span a rebind. Send one generic read only for the current
+                // sender's own numbered input, or keep the legacy unnumbered behavior.
                 let current = state.config_snapshot();
-                if feishu_owner
-                    .is_none_or(|owner| seq != 0 && owner == feishu_queue_owner(&current))
+                if feishu_owners.is_empty()
+                    || (seq != 0
+                        && current.channels.feishu.enabled
+                        && feishu_owners.contains(&feishu_queue_owner(&current)))
                 {
                     let _ = send("feishu", &current, &text).await;
                 }
@@ -1057,7 +1060,7 @@ fn idle_exit_skips_only_feishu_in_a_mixed_read_receipt() {
         "session",
         crate::agents::interject::ReadReceipts {
             channels: vec!["slack".into(), "feishu".into(), "telegram".into()],
-            feishu_owner: None,
+            ..Default::default()
         },
         vec![pending],
         async |ch: &str, _: &AppConfig, _: &str| {
@@ -1148,6 +1151,13 @@ async fn feishu_read_waits_for_every_queued_reply_without_holding_other_channels
 
     let dir = tempfile::tempdir().unwrap();
     let state = test_state(dir.path());
+    {
+        let mut config = state.config.lock().unwrap();
+        let bot = &mut config.channels.feishu;
+        bot.enabled = true;
+        bot.app_id = "example".into();
+        bot.open_id = "sender".into();
+    }
     let sid = "working";
     state
         .agents

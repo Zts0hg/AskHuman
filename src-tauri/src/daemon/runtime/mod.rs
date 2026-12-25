@@ -1384,7 +1384,7 @@ async fn serve(
     let registry = RequestRegistry::new();
     let recovery = loop {
         match live_update::Runtime::open(&registry) {
-            Ok(runtime) => break Some(runtime),
+            Ok(runtime) => break runtime,
             Err(error)
                 if error
                     .chain()
@@ -1401,6 +1401,10 @@ async fn serve(
             }
         }
     };
+    let interject = crate::agents::interject::InterjectStore::load_reconciled(
+        &crate::paths::interject_file(),
+        |id| completed_interjections(&recovery.store, id),
+    );
     let state = Arc::new(ServerState {
         startup_fp,
         exe_path,
@@ -1416,7 +1420,7 @@ async fn serve(
         closing: AtomicBool::new(false),
         remote: Default::default(),
         registry,
-        recovery,
+        recovery: Some(recovery),
         popup_announcement: Default::default(),
         popup_focus: Mutex::new(PopupFocusArbiter::new()),
         popup_inbox: Mutex::new(super::popup_inbox::Host::default()),
@@ -1434,7 +1438,7 @@ async fn serve(
         agent_controls: crate::agents::control::ControlStore::load(),
         antigravity_trees: Default::default(),
         failure_confirmations,
-        interject: crate::agents::interject::InterjectStore::load(),
+        interject,
         feishu_queued: Mutex::default(),
         #[cfg(test)]
         interject_receipt_trace: Mutex::new(Vec::new()),
@@ -1475,7 +1479,7 @@ async fn serve(
                     if let Err(error) = recovery.restore(&state).await {
                         log(&format!("waiting to restore pending requests: {error}"));
                     }
-                } else if let Err(error) = recovery.maintain() {
+                } else if let Err(error) = recovery.maintain(&state) {
                     log(&format!("cannot maintain recovery callers: {error}"));
                 }
                 recovery.repair_surfaces(&state).await;
@@ -2047,6 +2051,22 @@ enum Control {
     Closed,
 }
 
+// The recovery store saves a terminal answer before it is released to the
+// caller. Its saved input IDs can settle a stale queue even after cleanup failed.
+fn completed_interjections(store: &super::recovery::Store, id: &str) -> Vec<String> {
+    let Ok(Some(saved)) = store.request(id) else {
+        return Vec::new();
+    };
+    if !matches!(saved.outcome, Some(super::recovery::Outcome::Ask(result)) if result.exit_code == 0)
+    {
+        return Vec::new();
+    }
+    saved
+        .decision
+        .and_then(|decision| serde_json::from_value(decision["interjection_ids"].clone()).ok())
+        .unwrap_or_default()
+}
+
 /// The interjection queue of one Agent session, as the answer to one of its requests sees it.
 struct SessionInterjections {
     state: std::sync::Weak<ServerState>,
@@ -2090,11 +2110,11 @@ impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections
             .unwrap_or_default()
     }
 
-    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String]) -> bool {
+    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String], request_id: &str) -> bool {
         self.state.upgrade().is_some_and(|state| {
             state
                 .interject
-                .checkpoint_answer(&self.session_id, owner, ids)
+                .checkpoint_answer(&self.session_id, owner, ids, request_id)
         })
     }
 
@@ -6987,7 +7007,15 @@ mod tests {
         dir: &std::path::Path,
         task: &crate::ipc::TaskRequest,
     ) -> Arc<crate::daemon::recovery::RequestContext> {
-        use crate::daemon::recovery::{Call, Request, RequestContext, Store, Task};
+        interject_recovery_with_call(dir, task, &crate::daemon::recovery::Call::new())
+    }
+
+    fn interject_recovery_with_call(
+        dir: &std::path::Path,
+        task: &crate::ipc::TaskRequest,
+        call: &crate::daemon::recovery::Call,
+    ) -> Arc<crate::daemon::recovery::RequestContext> {
+        use crate::daemon::recovery::{Request, RequestContext, Store, Task};
         let id = uuid::Uuid::new_v4().to_string();
         let store = Arc::new(Store::open(&dir.join("requests.sqlite3")).unwrap());
         store
@@ -6998,7 +7026,7 @@ mod tests {
                     show: None,
                     created_at_ms: 123,
                 },
-                &Call::new(),
+                call,
                 "test",
             )
             .unwrap();
@@ -7717,6 +7745,83 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn a_completed_answer_settles_only_its_checkpointed_numbered_input() {
+        use crate::agents::interject::InterjectStore;
+        use crate::daemon::recovery::{Call, Outcome, Store};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interject.json");
+        let state = super::test_state(dir.path());
+        let mut task = interject_task(false);
+        task.agent_kind = Some("codex".into());
+        let call = Call::new();
+        let context = interject_recovery_with_call(dir.path(), &task, &call);
+        state.interject.append_feishu("session", "first", "owner");
+        save_answer_with_interjections(&state, &context);
+        let owner = Arc::new(());
+        let snapshot = state
+            .interject
+            .snapshot_for_answer("session", Arc::downgrade(&owner));
+        let ids = [snapshot[0].0.clone()];
+        state.interject.append_feishu("session", "later", "owner");
+        state.interject.persist();
+        let unread = std::fs::read(&path).unwrap();
+        assert!(state.interject.checkpoint_answer(
+            "session",
+            &Arc::downgrade(&owner),
+            &ids,
+            &context.id
+        ));
+        let checkpoint = std::fs::read(&path).unwrap();
+        let pins = state.interject.checkpointed_requests();
+        assert!(pins.contains(&context.id));
+        let request_id = context.id.clone();
+        assert!(super::completed_interjections(&context.store, &context.id).is_empty());
+        drop(owner);
+        let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
+        assert!(coordinator.restore_answer().unwrap());
+        let result = rx.recv().await.unwrap();
+        assert_eq!(result.stdout, "[user_interjection]\nfirst");
+        context
+            .store
+            .finish(&context.id, &Outcome::Ask(result))
+            .unwrap();
+        context.store.delivered(&call).unwrap();
+        drop(coordinator);
+        drop(context);
+        drop(state);
+
+        // Reconstruct the last durable snapshot when post-render cleanup failed.
+        let store = Store::open(&dir.path().join("requests.sqlite3")).unwrap();
+        std::fs::write(&path, checkpoint).unwrap();
+        let after_expiry = chrono::Utc::now().timestamp_millis() + 600_000;
+        store.prune_except(after_expiry, &pins).unwrap();
+        assert!(store.request(&request_id).unwrap().is_some());
+        let restored =
+            InterjectStore::load_reconciled(&path, |id| super::completed_interjections(&store, id));
+        assert!(restored.checkpointed_requests().is_empty());
+        assert_eq!(
+            InterjectStore::load_from(&path).queued_text("session"),
+            "later"
+        );
+        let batch = restored
+            .take_idle_feishu("session", "owner")
+            .unwrap()
+            .unwrap();
+        assert_eq!(batch.text, "later");
+        // A decision can exist without a successful handoff. Never clear by decision alone.
+        std::fs::write(&path, unread).unwrap();
+        let restored =
+            InterjectStore::load_reconciled(&path, |id| super::completed_interjections(&store, id));
+        assert_eq!(restored.queued_text("session"), "first\n\nlater");
+        store
+            .prune_except(after_expiry, &restored.checkpointed_requests())
+            .unwrap();
+        assert!(store.request(&request_id).unwrap().is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn an_unwritable_handoff_keeps_numbered_input_out_of_the_answer() {
         let dir = tempfile::tempdir().unwrap();
         let state = super::test_state(dir.path());
@@ -7780,7 +7885,10 @@ mod tests {
                 let batch = pending.unwrap();
                 assert_eq!(batch.text, "later");
                 let read = batch.read_receipts(vec!["feishu".into()]);
-                assert_eq!(read.feishu_owner.as_deref(), Some("owner"));
+                assert_eq!(
+                    read.feishu_owners,
+                    std::collections::HashSet::from(["owner".to_owned()])
+                );
                 assert_eq!(read.channels, ["feishu"]);
                 assert!(restored.interject_receipt_trace.lock().unwrap().is_empty());
             } else {
