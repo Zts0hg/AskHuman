@@ -2076,8 +2076,8 @@ struct SessionInterjections {
 }
 
 impl SessionInterjections {
-    /// The switch controls new answers. An accepted answer already owns its saved
-    /// entries and must still remove those IDs after a successful restore.
+    /// The switch controls new answers. Restored decisions still consult the
+    /// queue for entries they can safely carry to a waiting caller.
     fn for_task(
         state: &Arc<ServerState>,
         task: &TaskRequest,
@@ -2105,18 +2105,31 @@ impl SessionInterjections {
 }
 
 impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections {
-    fn snapshot(&self, owner: std::sync::Weak<()>) -> Vec<(String, crate::models::Interjection)> {
+    fn snapshot(
+        &self,
+        owner: std::sync::Weak<()>,
+        saved_ids: Option<&[String]>,
+    ) -> crate::agents::interject::AnswerSnapshot {
         self.state
             .upgrade()
-            .map(|state| state.interject.snapshot_for_answer(&self.session_id, owner))
+            .map(|state| {
+                state
+                    .interject
+                    .reserve_answer(&self.session_id, owner, saved_ids)
+            })
             .unwrap_or_default()
     }
 
-    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String], request_id: &str) -> bool {
+    fn prepare(
+        &self,
+        owner: &std::sync::Weak<()>,
+        numbered_ids: &[String],
+        request_id: &str,
+    ) -> bool {
         self.state.upgrade().is_some_and(|state| {
             state
                 .interject
-                .checkpoint_answer(&self.session_id, owner, ids, request_id)
+                .checkpoint_answer(&self.session_id, owner, numbered_ids, request_id)
         })
     }
 
@@ -7558,7 +7571,8 @@ mod tests {
             let mut task = interject_task(whats_next);
             task.agent_kind = Some("codex".into());
             let context = interject_recovery(dir.path(), &task);
-            let (coordinator, mut answer) = interject_coordinator(&state, &task, Some(context));
+            let (coordinator, mut answer) =
+                interject_coordinator(&state, &task, Some(context.clone()));
             let queue = &state.interject;
             let active = Arc::new(());
             queue.composer_opened("session");
@@ -7579,10 +7593,13 @@ mod tests {
             assert!(matches!(queue.poll("session"), PollOutcome::None));
             assert!(queue.take_idle_feishu("session", "owner").is_err());
             assert!(acknowledgment.unwrap().await.is_err());
-            assert_eq!(
-                answer.recv().await.unwrap().stdout,
-                "[user_interjection]\nqueued text"
-            );
+            let rendered = answer.recv().await.unwrap();
+            assert_eq!(rendered.stdout, "[user_interjection]\nqueued text");
+            assert!(matches!(queue.poll("session"), PollOutcome::None));
+            assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+            context
+                .finish(&crate::daemon::recovery::Outcome::Ask(rendered))
+                .unwrap();
             assert_eq!(queue.pending_count("session"), 0);
             queue.composer_closed("session");
             assert!(queue
@@ -7743,6 +7760,174 @@ mod tests {
                 })
             )
             .unwrap());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn restored_answer_cannot_repeat_a_hook_read_or_pick_up_an_identical_append() {
+        use crate::daemon::recovery::Outcome;
+        use crate::ipc::{read_msg, InterjectAction, ServerMsg};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut task = interject_task(false);
+        task.agent_kind = Some("codex".into());
+        let context = interject_recovery(dir.path(), &task);
+        let state = super::test_state(dir.path());
+        state.interject.append_feishu("session", "same", "owner");
+        state.interject.persist();
+        save_answer_with_interjections(&state, &context);
+        drop(state);
+
+        // The daemon serves tools while the old Ask is still attaching its IM channels.
+        let state = super::test_state(dir.path());
+        let (hook, daemon) = tokio::io::duplex(4096);
+        let mut writer: super::Writer = Box::new(daemon);
+        assert!(super::answer_interject_poll(&state, &mut writer, "session")
+            .await
+            .is_none());
+        let mut reader = tokio::io::BufReader::new(hook);
+        assert!(matches!(
+            read_msg(&mut reader).await.unwrap(),
+            Some(ServerMsg::InterjectDecision {
+                action: InterjectAction::Message, text, ..
+            }) if text == "same"
+        ));
+        state.interject.append_feishu("session", "same", "other");
+        state.interject.persist();
+        let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
+        assert!(coordinator.restore_answer().unwrap());
+        let answer = rx.recv().await.unwrap();
+        assert!(!answer.stdout.contains("same"));
+        context.finish(&Outcome::Ask(answer)).unwrap();
+        assert!(super::completed_interjections(&context.store, &context.id).is_empty());
+        assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
+        assert!(state
+            .interject
+            .take_idle_feishu("session", "owner")
+            .is_err());
+        let pending = state
+            .interject
+            .take_idle_feishu("session", "other")
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.text, "same");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn restored_answer_preserves_ordinary_text_and_legacy_attachments_after_cleanup() {
+        for legacy in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut task = interject_task(false);
+            task.agent_kind = Some("codex".into());
+            let context = interject_recovery(dir.path(), &task);
+            let state = super::test_state(dir.path());
+            let attachment = crate::models::FileAttachment {
+                path: "/tmp/example.txt".into(),
+                name: "example.txt".into(),
+                size: 8,
+                is_image: false,
+            };
+            state
+                .interject
+                .append("session", "attached", vec![attachment], None);
+            if legacy {
+                save_answer_with_interjections(&state, &context);
+                assert!(state.interject.clear("session"));
+                state.interject.persist();
+            } else {
+                state.interject.append("session", "ordinary", vec![], None);
+                let (coordinator, mut rx) =
+                    interject_coordinator(&state, &task, Some(context.clone()));
+                assert!(coordinator.try_submit(interject_answer()));
+                assert!(rx.recv().await.unwrap().stdout.contains("ordinary"));
+            }
+            drop(state);
+            let state = super::test_state(dir.path());
+            assert_eq!(state.interject.pending_count("session"), 0);
+            let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context));
+            assert!(coordinator.restore_answer().unwrap());
+            let answer = rx.recv().await.unwrap();
+            assert!(answer.stdout.contains("/tmp/example.txt"));
+            assert_eq!(answer.stdout.contains("ordinary"), !legacy);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn restored_answer_needs_a_waiter_and_spends_only_one_warned_recovery() {
+        use crate::daemon::recovery::{Call, Outcome, RequestContext};
+
+        for (waiter, interrupted_again) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut task = interject_task(true);
+            task.agent_kind = Some("codex".into());
+            let call = Call::new();
+            let context = interject_recovery_with_call(dir.path(), &task, &call);
+            if waiter {
+                context
+                    .store
+                    .attach(&context.id, &Call::new(), "test")
+                    .unwrap();
+            }
+            let state = super::test_state(dir.path());
+            state.interject.append_feishu("session", "first", "owner");
+            let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
+            assert!(coordinator.try_submit(interject_answer()));
+            state.interject.append_feishu("session", "later", "owner");
+            assert_eq!(
+                rx.recv().await.unwrap().stdout,
+                "[user_interjection]\nfirst"
+            );
+            // The caller cannot see the rendered answer until the terminal result is saved.
+            assert!(matches!(
+                state.interject.poll("session"),
+                crate::agents::interject::PollOutcome::None
+            ));
+            let store = context.store.clone();
+            let id = context.id.clone();
+            drop((state, context, coordinator));
+            store.cancel_absent_call(&call.id).unwrap();
+            assert_eq!(store.active_calls(&id).unwrap(), u64::from(waiter));
+
+            let state = super::test_state(dir.path());
+            let context = RequestContext::new(store.clone(), id.clone(), true);
+            let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
+            assert!(coordinator.restore_answer().unwrap());
+            let answer = rx.recv().await.unwrap();
+            assert_eq!(answer.stdout.contains("first\n[AskHuman recovery]"), waiter);
+            assert!(!answer.stdout.contains("later"));
+            if !interrupted_again {
+                context.finish(&Outcome::Ask(answer)).unwrap();
+            }
+            assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+            drop((state, context, coordinator));
+
+            let state = super::test_state(dir.path());
+            if interrupted_again {
+                let context = RequestContext::new(store.clone(), id.clone(), true);
+                let (coordinator, mut rx) =
+                    interject_coordinator(&state, &task, Some(context.clone()));
+                assert!(coordinator.restore_answer().unwrap());
+                let answer = rx.recv().await.unwrap();
+                assert!(!answer.stdout.contains("first"));
+                assert!(!answer.stdout.contains("later"));
+                context.finish(&Outcome::Ask(answer)).unwrap();
+            }
+            let pending = state.interject.snapshot("session");
+            assert_eq!(pending.len(), if waiter { 1 } else { 2 });
+            if !waiter {
+                assert!(pending[0]
+                    .1
+                    .message
+                    .starts_with("first\n[AskHuman recovery]"));
+            }
+            assert_eq!(pending.last().unwrap().1.message, "later");
+            assert_eq!(
+                super::completed_interjections(&store, &id).len(),
+                usize::from(waiter && !interrupted_again)
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -7925,7 +8110,8 @@ mod tests {
 
             let restored = super::test_state(dir.path());
             restored.config.lock().unwrap().experimental.agent_notes = false;
-            let (coordinator, mut rx) = interject_coordinator(&restored, &task, Some(context));
+            let (coordinator, mut rx) =
+                interject_coordinator(&restored, &task, Some(context.clone()));
             assert!(coordinator.restore_answer().unwrap());
             if later {
                 restored
@@ -7936,10 +8122,11 @@ mod tests {
                 .interject
                 .take_idle_feishu("session", "owner")
                 .is_err());
-            assert_eq!(
-                rx.recv().await.unwrap().stdout,
-                "[user_interjection]\nfirst"
-            );
+            let rendered = rx.recv().await.unwrap();
+            assert_eq!(rendered.stdout, "[user_interjection]\nfirst");
+            context
+                .finish(&crate::daemon::recovery::Outcome::Ask(rendered))
+                .unwrap();
             let from_disk = super::test_state(dir.path());
             let pending = from_disk
                 .interject

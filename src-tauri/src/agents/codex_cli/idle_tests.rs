@@ -596,6 +596,43 @@ async fn a_live_turn_overrides_an_idle_metadata_snapshot_in_status() {
 }
 
 #[tokio::test]
+async fn preflight_identifies_intervening_work_only_with_valid_history() {
+    for (data, expected) in [
+        (json!([]), SubmitOutcome::Unavailable),
+        (
+            json!([{"id":"current","status":"inProgress"}]),
+            SubmitOutcome::Working,
+        ),
+    ] {
+        let (home, server) = fixture(vec![
+            loaded(),
+            metadata(),
+            ("thread/turns/list", json!({"data":data})),
+        ]);
+        let mut observations = Vec::new();
+        let result = super::submit_idle(
+            &[home.path().to_owned()],
+            SID,
+            BODY,
+            || (),
+            |(), status, id| {
+                observations.push((status, id.map(str::to_owned)));
+                Ok(())
+            },
+            |(), _| panic!("neither case can submit idle input"),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(result, Err(reason) if reason == expected));
+        let mut states = vec![(ThreadState::Unverified, None)];
+        if expected == SubmitOutcome::Working {
+            states.push((ThreadState::Working, Some("current".to_owned())));
+        }
+        assert_eq!(observations, states);
+    }
+}
+
+#[tokio::test]
 async fn status_pages_once_and_requires_no_terminal_or_process() {
     let (dir, server) = fixture(vec![
         (

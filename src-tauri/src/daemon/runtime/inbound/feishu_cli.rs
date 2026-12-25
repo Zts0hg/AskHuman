@@ -169,13 +169,11 @@ fn record_status(
     sid: &str,
     check: Option<u64>,
     status: ThreadState,
-    finished: Option<&str>,
+    turn_id: Option<&str>,
 ) {
     // A new question suppresses display but cannot erase evidence of unload.
     let Some(check) = check else { return };
-    if state
-        .agents
-        .record_codex_check(sid, check, status, finished)
+    if state.agents.record_codex_check(sid, check, status, turn_id)
         && status == ThreadState::Idle
         && !waiting(state, sid)
     {
@@ -190,8 +188,8 @@ async fn lookup(state: &ServerState, groups: Candidates) -> Observations {
             &homes,
             &ids,
             |sid| state.agents.begin_codex_check(sid),
-            |sid, check, status, finished| {
-                record_status(state, &mut idle, sid, check, status, finished)
+            |sid, check, status, turn_id| {
+                record_status(state, &mut idle, sid, check, status, turn_id)
             },
         )
         .await;
@@ -381,12 +379,12 @@ async fn dispatch_in(
         let observed = check.and_then(|id| state.agents.codex_check_state(sid, id));
         check_transition(observed, current["state"] == "working")
     };
-    let observe = |check: Option<u64>, status, finished: Option<&str>| {
+    let observe = |check: Option<u64>, status, turn_id: Option<&str>| {
         observed_owner = true;
         // The read supersedes work reported before it, including during discovery.
         // New work during the read invalidates its check and keeps the working path.
         if let Some(id) = check {
-            state.agents.record_codex_check(sid, id, status, finished);
+            state.agents.record_codex_check(sid, id, status, turn_id);
         }
         Ok(())
     };
@@ -702,8 +700,8 @@ mod tests {
                 &homes,
                 &ids,
                 |id| state.agents.begin_codex_check(id),
-                |id, check, status, finished| {
-                    record_status(&state, &mut rows, id, check, status, finished)
+                |id, check, status, turn_id| {
+                    record_status(&state, &mut rows, id, check, status, turn_id)
                 },
             )
             .await;
@@ -2005,6 +2003,36 @@ mod tests {
         assert!(!eligible(
             &json!({"kind":"codex","state":"idle","waitingRequestId":"approval"})
         ));
+    }
+
+    #[tokio::test]
+    async fn a_failed_working_queue_save_refuses_delivery_and_preserves_the_claim() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "test-cli";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let claims = dir.path().join("claims");
+        let path = dir.path().join("interject.json");
+        std::fs::create_dir(&path).unwrap();
+        let send = |id: &'static str| {
+            let ev = event(id);
+            let (state, config, claims) = (&state, &config, &claims);
+            async move { dispatch(state, config, &ev, 1, "hello", Lang::En, claims).await }
+        };
+        assert!(matches!(send("first").await, Handled::Reply(text, None)
+            if text.contains("not sent") && !text.contains("interject.json")));
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(state.feishu_queued.lock().unwrap().is_empty());
+        assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+
+        std::fs::remove_dir(&path).unwrap();
+        assert!(matches!(send("first").await, Handled::Silent));
+        assert!(matches!(send("new").await, Handled::Reply(_, Some(_))));
+        let restored = crate::agents::interject::InterjectStore::load_from(&path);
+        assert_eq!(restored.queued_text(sid), "hello");
     }
 
     #[tokio::test]
