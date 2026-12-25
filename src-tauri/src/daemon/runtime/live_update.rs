@@ -513,7 +513,7 @@ impl Runtime {
                 };
                 if !observe_worker.context.is_finished() {
                     loop {
-                        match runtime.store.finish(&observe_worker.context.id, &outcome) {
+                        match observe_worker.context.finish(&outcome) {
                             Ok(()) => {
                                 observe_worker.context.mark_finished();
                                 break;
@@ -667,7 +667,7 @@ async fn send(writer: &mut Writer, event: Event) -> std::io::Result<()> {
 
 async fn save_outcome(context: &RequestContext, outcome: Outcome) -> Outcome {
     loop {
-        match context.store.finish(&context.id, &outcome) {
+        match context.finish(&outcome) {
             Ok(()) => {
                 context.mark_finished();
                 return outcome;

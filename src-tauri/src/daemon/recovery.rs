@@ -17,6 +17,7 @@ use std::time::Duration;
 
 pub const VERSION: u32 = 1;
 const SCHEMA_VERSION: u32 = 6;
+pub(super) const RENDERED_INTERJECTIONS: &str = "ask/rendered-interjections";
 
 /// Returned when the on-disk recovery database has a newer `user_version` than this binary supports.
 #[derive(Debug)]
@@ -312,6 +313,9 @@ pub struct RequestContext {
     recovering: AtomicBool,
     pause_draining: AtomicBool,
     finished: AtomicBool,
+    // Scoped to this rendering attempt. A restored decision can carry more
+    // input than the answer actually returned to the caller.
+    rendered_interjections: std::sync::OnceLock<Vec<String>>,
     pending: Mutex<std::collections::HashMap<String, serde_json::Map<String, Value>>>,
     routing: Mutex<()>,
 }
@@ -337,6 +341,7 @@ impl RequestContext {
             recovering: AtomicBool::new(restoring),
             pause_draining: AtomicBool::new(false),
             finished: AtomicBool::new(false),
+            rendered_interjections: Default::default(),
             pending: Mutex::new(std::collections::HashMap::new()),
             routing: Mutex::new(()),
         })
@@ -447,6 +452,20 @@ impl RequestContext {
 
     pub fn is_quiescent(&self) -> bool {
         self.operations.load(Ordering::SeqCst) == 0
+    }
+
+    pub(crate) fn record_rendered_interjections(&self, ids: Vec<String>) {
+        // The coordinator emits its answer only once.
+        let _ = self.rendered_interjections.set(ids);
+    }
+
+    pub(crate) fn finish(&self, outcome: &Outcome) -> Result<()> {
+        let ids = self
+            .rendered_interjections
+            .get()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        self.store.finish_with_interjections(&self.id, outcome, ids)
     }
 
     pub fn mark_finished(&self) {
@@ -874,6 +893,15 @@ impl Store {
 
     /// Final results are immutable, including during a retried finalizer.
     pub fn finish(&self, request_id: &str, outcome: &Outcome) -> Result<()> {
+        self.finish_with_interjections(request_id, outcome, &[])
+    }
+
+    fn finish_with_interjections(
+        &self,
+        request_id: &str,
+        outcome: &Outcome,
+        rendered: &[String],
+    ) -> Result<()> {
         let encoded = serde_json::to_string(outcome)?;
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction()?;
@@ -899,6 +927,19 @@ impl Store {
             "UPDATE requests SET outcome=?2 WHERE id=?1 AND outcome IS NULL",
             params![request_id, encoded],
         )?;
+        // Only an actual successful rendering can settle a stale queue. The
+        // evidence and terminal result must survive or roll back together.
+        if !rendered.is_empty() && matches!(outcome, Outcome::Ask(answer) if answer.exit_code == 0)
+        {
+            transaction.execute(
+                "INSERT INTO checkpoints(request_id,channel,payload) VALUES(?1,?2,?3)",
+                params![
+                    request_id,
+                    RENDERED_INTERJECTIONS,
+                    serde_json::to_string(rendered)?
+                ],
+            )?;
+        }
         transaction.execute("INSERT INTO completed(request_id,at_ms) VALUES(?1,?2) ON CONFLICT(request_id) DO NOTHING", params![request_id, chrono::Utc::now().timestamp_millis()])?;
         transaction.commit()?;
         Ok(())

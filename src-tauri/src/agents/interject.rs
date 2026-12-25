@@ -1,9 +1,10 @@
 //! Agent 插话（Interject）队列：daemon 内存中按 session 维护「待送达消息 + composer 状态 +
 //! 等待中的 hook」（spec `docs/specs/agent-interject.md` D2/D3/D4/D8）。
 //!
-//! 性能红线（spec §4）：hook 热路径零文件 IO——队列常驻内存（O(1) 查表）；
-//! `~/.askhuman/state/interject.json` 只在**变更时**由调用方触发原子落盘（`persist`）、
-//! daemon 启动 `load()` 读一次。composer 打开状态是连接态，不持久化。
+//! Hook lookups use the in-memory queue. A handoff of numbered Feishu input requires a
+//! synchronous disk checkpoint before the IPC frame carrying it (first or second) or before
+//! the answer returns it. Queue changes atomically replace `interject.json`. Composer
+//! connections and waiting hooks are transient.
 //!
 //! 交付语义（D3）：hook poll 时「有消息 → 原子出队（并发只交付一个）；composer 打开 → 挂起等待；
 //! 都没有 → 立即放行」。提交时若有等待中的 hook，**只有一个**拿到消息、其余放行。
@@ -46,6 +47,13 @@ impl InterjectReply {
     }
 }
 
+/// A numbered input restored from disk can outlive the registry's recent history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RestoredFeishu {
+    Unread,
+    Interrupted,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct InterjectEntry {
     id: String,
@@ -53,8 +61,7 @@ struct InterjectEntry {
     feishu_owner: Option<String>,
     // An unnumbered append can arrive while a held hook or answer is writing.
     unscoped_feishu: bool,
-    // Set only when a previous daemon left a numbered handoff unresolved.
-    recovering: bool,
+    restored_feishu: Option<RestoredFeishu>,
     text: String,
     attachments: Vec<FileAttachment>,
     reply: Option<InterjectReply>,
@@ -63,8 +70,12 @@ struct InterjectEntry {
 const RECOVERY_WARNING: &str = "[AskHuman recovery] The preceding instruction may already have been delivered. Check the original conversation, execution records and actual results first. Do not repeat completed work. Follow up on work in progress. If the outcome is unclear and repeating an action could have side effects, ask the user before acting.";
 
 impl InterjectEntry {
+    fn recovering(&self) -> bool {
+        self.restored_feishu == Some(RestoredFeishu::Interrupted)
+    }
+
     fn message(&self) -> Cow<'_, str> {
-        if self.recovering {
+        if self.recovering() {
             Cow::Owned(format!("{}\n{RECOVERY_WARNING}", self.text))
         } else {
             Cow::Borrowed(&self.text)
@@ -285,6 +296,32 @@ impl Entry {
         had
     }
 
+    /// History eviction leaves no registration on disk. Keep only restored numbered input
+    /// until its next ordinary delivery. An explicit session end always calls finish_session.
+    fn prune_unregistered(&mut self) -> bool {
+        if !cfg!(target_os = "macos") {
+            return self.finish_session();
+        }
+        let before = self.entries.len();
+        self.entries.retain(|item| item.restored_feishu.is_some());
+        let removed = before != self.entries.len();
+        let pending = !self.entries.is_empty();
+        // The first poll can take the batch before its activity report registers the session.
+        // Keep its writer valid for checkpointing and for requeue on a failed IPC write.
+        if !pending
+            && !self
+                .hook
+                .upgrade()
+                .is_some_and(|batch| batch.iter().any(|item| item.restored_feishu.is_some()))
+        {
+            return self.finish_session() || removed;
+        }
+        let channels = self.receipt_channels.len();
+        self.receipt_channels
+            .retain(|channel| pending && channel == "feishu");
+        removed || channels != self.receipt_channels.len()
+    }
+
     fn prune_waiters(&mut self) {
         for waiter in self.waiters.extract_if(.., |w| {
             w.sender.is_closed() || turn_expired(w.turn.as_ref())
@@ -337,7 +374,7 @@ fn join_text<'a>(entries: impl IntoIterator<Item = &'a InterjectEntry>) -> Strin
     entries
         .into_iter()
         .map(|entry| {
-            if entry.recovering {
+            if entry.recovering() {
                 entry.message()
             } else {
                 Cow::Borrowed(entry.text.trim())
@@ -389,8 +426,7 @@ impl InterjectStore {
         }
     }
 
-    /// 从 `interject.json` 还原待送达条目（缺失/解析失败 → 空）。已结束会话的残留条目
-    /// 由 daemon 周期 tick 的 `retain_sessions` 与 session-end 事件清理。
+    /// Restore a test queue without any recorded terminal answers.
     #[cfg(test)]
     pub(crate) fn load_from(path: &Path) -> Self {
         Self::load_reconciled(path, |_| Vec::new())
@@ -447,11 +483,19 @@ impl InterjectStore {
                             .get(index)
                             .cloned()
                             .unwrap_or_else(|| legacy_id(&sid, index, &text, &attachments));
+                        let binding = parsed.feishu_owners.get(&id);
+                        let feishu_owner = binding.cloned().flatten();
+                        let restored_feishu = feishu_owner.as_ref().map(|_| {
+                            if parsed.uncertain_feishu.contains(&id) {
+                                RestoredFeishu::Interrupted
+                            } else {
+                                RestoredFeishu::Unread
+                            }
+                        });
                         InterjectEntry {
-                            feishu_owner: parsed.feishu_owners.get(&id).cloned().flatten(),
-                            recovering: parsed.uncertain_feishu.contains(&id)
-                                && matches!(parsed.feishu_owners.get(&id), Some(Some(_))),
-                            unscoped_feishu: matches!(parsed.feishu_owners.get(&id), Some(None)),
+                            feishu_owner,
+                            restored_feishu,
+                            unscoped_feishu: matches!(binding, Some(None)),
                             id,
                             text,
                             attachments,
@@ -461,7 +505,7 @@ impl InterjectStore {
                 })
                 .collect();
             let before = entries.len();
-            entries.retain(|entry| !entry.recovering || !consumed.contains(&entry.id));
+            entries.retain(|entry| !entry.recovering() || !consumed.contains(&entry.id));
             if !sid.is_empty() && !entries.is_empty() {
                 // 仅为仍有待送达条目的 session 恢复来源渠道（回执只在消息被消费时才有意义）。
                 let mut receipt_channels: Vec<String> = parsed
@@ -547,7 +591,7 @@ impl InterjectStore {
                 .chain(&entry.entries)
             {
                 let handing_off = entry.handoff.contains(&item.id);
-                if handing_off && item.recovering {
+                if handing_off && item.recovering() {
                     // Spend the single recovery allowance before handing it off again.
                     spent_recovery = true;
                     continue;
@@ -565,7 +609,7 @@ impl InterjectStore {
                             .insert(item.id.clone(), request.clone());
                     }
                 }
-                if item.recovering || handing_off {
+                if item.recovering() || handing_off {
                     data.uncertain_feishu.insert(item.id.clone());
                 }
                 items.push(item);
@@ -712,7 +756,7 @@ impl InterjectStore {
                 id: uuid::Uuid::new_v4().to_string(),
                 feishu_owner: None,
                 unscoped_feishu: false,
-                recovering: false,
+                restored_feishu: None,
                 text: text.to_string(),
                 attachments,
                 reply: None,
@@ -754,7 +798,7 @@ impl InterjectStore {
                 id: uuid::Uuid::new_v4().to_string(),
                 feishu_owner: None,
                 unscoped_feishu: false,
-                recovering: false,
+                restored_feishu: None,
                 text: text.to_owned(),
                 attachments: normalize_attachments(attachments),
                 reply: Some(reply),
@@ -791,7 +835,7 @@ impl InterjectStore {
             reply: None,
             feishu_owner: Some(owner.to_owned()),
             unscoped_feishu: false,
-            recovering: false,
+            restored_feishu: None,
         });
         if !e.receipt_channels.iter().any(|ch| ch == "feishu") {
             e.receipt_channels.push("feishu".to_owned());
@@ -916,7 +960,7 @@ impl InterjectStore {
             id: uuid::Uuid::new_v4().to_string(),
             feishu_owner: None,
             unscoped_feishu: receipt_channel == Some("feishu"),
-            recovering: false,
+            restored_feishu: None,
             text: text.to_string(),
             attachments,
             reply,
@@ -1167,7 +1211,7 @@ impl InterjectStore {
             let unread = entry.writing.strong_count() != 0
                 || entry.entries.iter().any(|e| e.feishu_owner.is_some());
             if !keep(sid, unread) {
-                changed |= entry.finish_session();
+                changed |= entry.prune_unregistered();
             }
             !entry.is_empty()
         });
@@ -1982,6 +2026,51 @@ mod tests {
         s.submit("s2", "y", Vec::new());
         assert!(s.remove_session("s2"));
         assert_eq!(s.pending_count("s2"), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn pruning_after_restart_keeps_only_numbered_entries_until_session_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interject.json");
+        let queue = InterjectStore::at(path.clone());
+        queue.append("s", "ordinary", vec![], Some("slack"));
+        queue.append_feishu("s", "first", "owner");
+        queue.append("s", "unnumbered", vec![], Some("feishu"));
+        queue.append_feishu("s", "second", "owner");
+        queue.append("other", "ordinary", vec![], Some("feishu"));
+        let original = queue.snapshot("s");
+        queue.persist();
+
+        let restored = InterjectStore::load_from(&path);
+        assert!(restored.retain_sessions(|_, _| false));
+        assert_eq!(restored.pending_count("other"), 0);
+        assert_eq!(
+            restored.snapshot("s"),
+            [original[1].clone(), original[3].clone()]
+        );
+        assert!(!restored.retain_sessions(|_, _| false));
+        restored.persist();
+
+        let restored = InterjectStore::load_from(&path);
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = restored.poll("s")
+        else {
+            panic!("missing numbered input")
+        };
+        assert_eq!(receipt_channels, ["feishu"]);
+        assert_eq!(delivery.text, "first\n\nsecond");
+        assert!(restored.checkpoint_hook("s", &delivery));
+        assert!(!restored.retain_sessions(|_, _| false));
+        assert!(restored.remove_session("s"));
+        // A failed write completing after SessionEnd cannot restore the batch.
+        restored.requeue_front("s", delivery, receipt_channels);
+        restored.persist();
+        assert!(InterjectStore::load_from(&path)
+            .pending_sessions()
+            .is_empty());
     }
 
     #[cfg(target_os = "macos")]
