@@ -711,38 +711,34 @@ pub(super) async fn finalize_expired_msg_compose_cards(state: &Arc<ServerState>)
 /// 幂等确保各渠道的单选卡回调路由任务在位（撤掉已无 picker 的渠道路由）。飞书 / 钉钉 / TG / Slack。
 /// Confirm 卡 message_id 一并纳入（与 pickers 共享路由任务）。
 pub(super) async fn ensure_select_routes(state: &Arc<ServerState>) {
-    let mut desired: HashMap<String, Vec<String>> = HashMap::new();
-    for p in state.select.pickers.lock().unwrap().iter() {
-        desired
-            .entry(p.channel.clone())
-            .or_default()
-            .push(p.message_id.clone());
-    }
-    for c in state.select.confirms.lock().unwrap().iter() {
-        desired
-            .entry(c.channel.clone())
-            .or_default()
-            .push(c.message_id.clone());
-    }
-    for mids in desired.values_mut() {
-        mids.sort();
-        mids.dedup();
-    }
-    {
+    // Decide removals under the same lock as installations. Only channel names
+    // survive a connect, never a list of cards that may change while we wait.
+    let desired = {
         let mut routes = state.select.routes.lock().unwrap();
+        let mut channels = std::collections::HashSet::new();
+        for p in state.select.pickers.lock().unwrap().iter() {
+            channels.insert(p.channel.clone());
+        }
+        for c in state.select.confirms.lock().unwrap().iter() {
+            channels.insert(c.channel.clone());
+        }
         routes.retain(|ch, h| {
-            if desired.contains_key(ch) {
+            if channels.contains(ch) {
                 true
             } else {
-                h.stop.notify_waiters();
+                h.stop.notify_one();
                 false
             }
         });
-    }
+        channels
+    };
     let config = state.config_snapshot();
-    for (ch, mids) in desired {
-        ensure_select_route_for(state, &config, &ch, mids).await;
-    }
+    futures_util::future::join_all(
+        desired
+            .iter()
+            .map(|ch| ensure_select_route_for(state, &config, ch)),
+    )
+    .await;
 }
 
 /// 幂等确保单一渠道的单选卡回调路由任务在位（飞书 / 钉钉 / TG / Slack；复用 watch 的路由句柄类型）。
@@ -752,22 +748,7 @@ pub(super) async fn ensure_select_route_for(
     state: &Arc<ServerState>,
     config: &AppConfig,
     channel_id: &str,
-    mids: Vec<String>,
 ) {
-    let msg_compose: HashMap<String, crate::msg_card::MsgComposePayload> = state
-        .select
-        .pickers
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|picker| picker.channel == channel_id && picker.kind == PickerKind::MsgCompose)
-        .filter_map(|picker| {
-            Some((
-                picker.message_id.clone(),
-                crate::msg_card::decode_payload(picker.payload.as_deref())?,
-            ))
-        })
-        .collect();
     // 取该渠道的共享 Router（渠道不可用则跳过；picker 仍在，渠道恢复后下一拍补挂）。
     let router: WatchChannelRouter = match channel_id {
         "feishu" => {
@@ -809,13 +790,48 @@ pub(super) async fn ensure_select_route_for(
         }
         _ => return,
     };
-    // 现任务仍绑定同一存活 Router 且卡集合未变 → 无事可做。
-    {
-        let routes = state.select.routes.lock().unwrap();
-        if let Some(h) = routes.get(channel_id) {
-            if h.router.is_same_alive(&router) && h.mids == mids {
-                return;
+    // No await from here through set_active and publication of its owner. A late
+    // connect must neither overwrite a newer route nor resurrect removed cards.
+    let mut routes = state.select.routes.lock().unwrap();
+    if let WatchChannelRouter::Feishu(r) = &router {
+        if !r.is_alive()
+            || state
+                .fs_router
+                .current()
+                .is_none_or(|live| !Arc::ptr_eq(&live, r))
+        {
+            return;
+        }
+    }
+    let mut mids = Vec::new();
+    let mut msg_compose = HashMap::new();
+    for picker in state.select.pickers.lock().unwrap().iter() {
+        if picker.channel != channel_id {
+            continue;
+        }
+        mids.push(picker.message_id.clone());
+        if picker.kind == PickerKind::MsgCompose && channel_id == "telegram" {
+            if let Some(payload) = crate::msg_card::decode_payload(picker.payload.as_deref()) {
+                msg_compose.insert(picker.message_id.clone(), payload);
             }
+        }
+    }
+    for c in state.select.confirms.lock().unwrap().iter() {
+        if c.channel == channel_id {
+            mids.push(c.message_id.clone());
+        }
+    }
+    if mids.is_empty() {
+        if let Some(old) = routes.remove(channel_id) {
+            old.stop.notify_one();
+        }
+        return;
+    }
+    mids.sort();
+    mids.dedup();
+    if let Some(h) = routes.get(channel_id) {
+        if h.router.is_same_alive(&router) && h.mids == mids {
+            return;
         }
     }
     let stop = Arc::new(tokio::sync::Notify::new());
@@ -938,7 +954,7 @@ pub(super) async fn ensure_select_route_for(
             WatchRouterRef::Slack(Arc::downgrade(r))
         }
     };
-    if let Some(old) = state.select.routes.lock().unwrap().insert(
+    if let Some(old) = routes.insert(
         channel_id.to_string(),
         WatchRouteHandle {
             stop,
@@ -946,8 +962,92 @@ pub(super) async fn ensure_select_route_for(
             mids,
         },
     ) {
-        old.stop.notify_waiters();
+        // One receiver per route. Keep the signal even if its task has not been polled yet.
+        old.stop.notify_one();
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn feishu_status_pages_survive_a_late_route_refresh_and_stay_removed() {
+    use http_body_util::Full;
+    use hyper::{body::Incoming, service::service_fn, Request, Response};
+    use hyper_util::rt::TokioIo;
+    use std::convert::Infallible;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    state.select.pickers.lock().unwrap().clear();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let mut config = state.config_snapshot();
+    let bot = &mut config.channels.feishu;
+    bot.enabled = true;
+    bot.base_url = format!("http://{addr}");
+    bot.app_id = "status-routes".into();
+    bot.app_secret = "test".into();
+    bot.open_id = "owner".into();
+    *state.config.lock().unwrap() = config.clone();
+    let page = |id: &str| PickerEntry {
+        channel: "feishu".into(),
+        message_id: id.into(),
+        kind: PickerKind::Status,
+        title: "Status".into(),
+        options: vec![format!("session-{id}")],
+        payload: Some("response".into()),
+        created_at: now_secs(),
+        posted_ms: now_ms(),
+    };
+    register_picker(&state, page("F1"));
+
+    // Both refreshes have seen only F1. Hold the connection gate until a newer
+    // refresh installs both pages on the shared loopback router.
+    let gate = state.fs_router.begin_connect().await;
+    let mut stale = std::pin::pin!(ensure_select_routes(&state));
+    let mut stale_after_removal = std::pin::pin!(ensure_select_routes(&state));
+    assert!(futures_util::poll!(stale.as_mut()).is_pending());
+    assert!(futures_util::poll!(stale_after_removal.as_mut()).is_pending());
+    let serve = async {
+        let (socket, _) = listener.accept().await.unwrap();
+        let service = service_fn(|_: Request<Incoming>| async move {
+            let body =
+                serde_json::json!({"code":0,"data":{"URL":format!("ws://{addr}/?service_id=1")}});
+            Ok::<_, Infallible>(Response::new(Full::new(bytes::Bytes::from(
+                body.to_string(),
+            ))))
+        });
+        hyper::server::conn::http1::Builder::new()
+            .keep_alive(false)
+            .serve_connection(TokioIo::new(socket), service)
+            .await
+            .unwrap();
+        let (socket, _) = listener.accept().await.unwrap();
+        tokio_tungstenite::accept_async(socket).await.unwrap()
+    };
+    let (_socket, router) = tokio::join!(serve, FsRouter::connect(&config.channels.feishu));
+    let router = router.unwrap();
+    assert!(matches!(
+        gate.install(&router, || false),
+        conn_slot::Installed::Shared { .. }
+    ));
+    register_picker(&state, page("F2"));
+    ensure_select_routes(&state).await;
+    let installed = || {
+        let routes = state.select.routes.lock().unwrap();
+        let route = &routes["feishu"];
+        assert_eq!(route.mids, ["F1", "F2"]);
+        route.stop.clone()
+    };
+    let owner = installed();
+    drop(gate);
+    stale.await;
+    assert!(Arc::ptr_eq(&owner, &installed()));
+
+    remove_picker(&state, "feishu", "F1");
+    remove_picker(&state, "feishu", "F2");
+    ensure_select_routes(&state).await;
+    stale_after_removal.await;
+    assert!(!state.select.routes.lock().unwrap().contains_key("feishu"));
 }
 
 /// 处理飞书单选卡 / 确认卡点击。

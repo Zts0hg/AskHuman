@@ -1136,6 +1136,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_answer_sends_one_read_only_to_a_current_sender_in_the_batch() {
+        let mixed = &["first", "second", "second"][..];
+        for (owners, app, sender, enabled, notify) in [
+            (mixed, "example", "first", true, true),
+            (mixed, "example", "second", true, true),
+            (mixed, "example", "absent", true, false),
+            (mixed, "other", "second", true, false),
+            (mixed, "example", "second", false, false),
+            (&[], "example", "legacy", true, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let sid = "working";
+            state
+                .agents
+                .upsert_working(AgentKind::Codex, sid, None, None);
+            let mut config = configured(&state);
+            for &owner in owners {
+                config.channels.feishu.open_id = owner.into();
+                state
+                    .interject
+                    .append_feishu(sid, "text", &feishu_queue_owner(&config));
+            }
+            if owners.is_empty() {
+                state
+                    .interject
+                    .append(sid, "unnumbered", vec![], Some("feishu"));
+            }
+            let ids: Vec<_> = state
+                .interject
+                .snapshot(sid)
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            let batch = state.interject.remove_delivered(sid, &ids).unwrap();
+            let sent = std::sync::Mutex::new(Vec::new());
+            let (queued, pending) = tokio::sync::watch::channel(());
+            let mut read = Box::pin(read_receipts(
+                &state,
+                sid,
+                batch,
+                vec![pending],
+                async |channel: &str, to: &AppConfig, text: &str| {
+                    assert_eq!(channel, "feishu");
+                    assert_eq!(to.channels.feishu.app_id, app);
+                    assert_eq!(to.channels.feishu.open_id, sender);
+                    sent.lock().unwrap().push(text.to_owned());
+                    Ok(())
+                },
+            ));
+            assert!(!receipt_ready(read.as_mut()));
+            {
+                let mut current = state.config.lock().unwrap();
+                let bot = &mut current.channels.feishu;
+                bot.app_id = app.into();
+                bot.open_id = sender.into();
+                bot.enabled = enabled;
+            }
+            drop(queued);
+            read.await;
+            let text =
+                crate::i18n::tr(Lang::current(), "autoChannel.msgReadReceipt").replace("{id}", "1");
+            assert_eq!(*sent.lock().unwrap(), vec![text; usize::from(notify)]);
+        }
+    }
+
+    #[tokio::test]
     async fn a_retired_thread_can_receive_a_fresh_numbered_message() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());

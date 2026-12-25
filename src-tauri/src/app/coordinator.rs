@@ -33,7 +33,7 @@ pub(crate) trait PendingInterjectionSource: Send + Sync {
     /// Reserve the queued messages against concurrent hooks for the lifetime of this answer.
     fn snapshot(&self, owner: std::sync::Weak<()>) -> Vec<(String, Interjection)>;
     /// Prepare only the entries in this decision, including a restored decision.
-    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String]) -> bool;
+    fn prepare(&self, owner: &std::sync::Weak<()>, ids: &[String], request_id: &str) -> bool;
     fn abandon(&self, owner: &std::sync::Weak<()>);
     /// Drops the entries whose answer has been delivered; later arrivals stay queued.
     fn remove_delivered(&self, ids: &[String]);
@@ -695,7 +695,12 @@ impl Coordinator {
             .interjection_source
             .get()
             .filter(|_| !result.interjections.is_empty());
-        if source.is_some_and(|source| !source.prepare(&owner, &interjection_ids)) {
+        if source.is_some_and(|source| {
+            request
+                .recovery
+                .as_ref()
+                .is_none_or(|ctx| !source.prepare(&owner, &interjection_ids, &ctx.id))
+        }) {
             // The answer can still reach the caller. Leave the whole batch for a later reader.
             result.interjections.clear();
         }
