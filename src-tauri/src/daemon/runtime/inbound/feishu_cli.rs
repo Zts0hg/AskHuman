@@ -244,7 +244,7 @@ fn authorized(event: &Value, config: &AppConfig) -> bool {
 fn check_transition(observed: Option<ThreadState>, now_working: bool) -> Result<(), SubmitOutcome> {
     match observed {
         Some(ThreadState::Idle) => Ok(()),
-        Some(ThreadState::Unloaded) => Err(SubmitOutcome::Unloaded),
+        Some(ThreadState::Mismatched | ThreadState::Unloaded) => Err(SubmitOutcome::Unloaded),
         Some(ThreadState::Ambiguous) => Err(SubmitOutcome::Ambiguous),
         Some(ThreadState::Unverified | ThreadState::HistoryUnavailable) => {
             Err(SubmitOutcome::Unavailable)
@@ -259,6 +259,12 @@ fn a_local_turn_start_before_submission_uses_the_working_path() {
     assert_eq!(check_transition(None, true), Err(SubmitOutcome::Working));
     assert_eq!(check_transition(Some(ThreadState::Idle), true), Ok(()));
     assert_eq!(check_transition(None, false), Err(SubmitOutcome::Rejected));
+    for state in [ThreadState::Mismatched, ThreadState::Unloaded] {
+        assert_eq!(
+            check_transition(Some(state), true),
+            Err(SubmitOutcome::Unloaded)
+        );
+    }
     for state in [
         ThreadState::Unverified,
         ThreadState::HistoryUnavailable,
@@ -504,7 +510,9 @@ async fn dispatch_in(
             {
                 return working().await;
             }
-            Err(ThreadState::Unloaded) if result == SubmitOutcome::Working => {
+            Err(ThreadState::Mismatched | ThreadState::Unloaded)
+                if result == SubmitOutcome::Working =>
+            {
                 return Handled::Idle(SubmitOutcome::Unloaded);
             }
             _ => {}
@@ -565,7 +573,7 @@ async fn send_receipt(config: &AppConfig, stage: IdleReceipt, lang: Lang) {
 
 pub(super) fn work_refusal(state: ThreadState, lang: Lang) -> String {
     let reason = match state {
-        ThreadState::Unloaded => SubmitOutcome::Unloaded,
+        ThreadState::Mismatched | ThreadState::Unloaded => SubmitOutcome::Unloaded,
         ThreadState::Unverified | ThreadState::HistoryUnavailable => SubmitOutcome::Unavailable,
         ThreadState::Ambiguous => SubmitOutcome::Ambiguous,
         _ => SubmitOutcome::Rejected,

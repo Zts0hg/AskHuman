@@ -180,7 +180,37 @@ pub struct RoutedFs {
     rx: UnboundedReceiver<FsInbound>,
 }
 
+/// Edit exact card bindings without replacing the receiver owned by the callback task.
+pub(crate) struct CardRoutes {
+    route_id: u64,
+    routes: std::sync::Weak<Mutex<Routes>>,
+}
+
+impl CardRoutes {
+    pub(crate) fn replace(&self, mids: &[String]) {
+        let Some(routes) = self.routes.upgrade() else {
+            return;
+        };
+        let mut routes = routes.lock().unwrap();
+        if !routes.sinks.contains_key(&self.route_id) {
+            return;
+        }
+        routes.cards.retain(|_, owner| *owner != self.route_id);
+        for mid in mids {
+            // A picker may already have become a watch card on another route.
+            routes.cards.entry(mid.clone()).or_insert(self.route_id);
+        }
+    }
+}
+
 impl RoutedFs {
+    pub(crate) fn card_routes(&self) -> CardRoutes {
+        CardRoutes {
+            route_id: self.route_id,
+            routes: Arc::downgrade(&self.routes),
+        }
+    }
+
     /// 标记本会话「当前活动」：登记卡片精确路由（如有 `message_id`）并认领该 open_id 的聊天消息。
     pub fn set_active(&self, message_id: Option<&str>, open_id: &str) {
         let mut r = self.routes.lock().unwrap();
@@ -233,6 +263,29 @@ impl Drop for RoutedFs {
     }
 }
 
+fn card_sink(routes: &Mutex<Routes>, mid: &str) -> Option<UnboundedSender<FsInbound>> {
+    if mid.is_empty() {
+        return None;
+    }
+    let routes = routes.lock().unwrap();
+    routes.sinks.get(routes.cards.get(mid)?).cloned()
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl FsRouter {
+    pub(crate) fn test_card_sink(&self, mid: &str) -> Option<UnboundedSender<FsInbound>> {
+        card_sink(&self.routes, mid)
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl CardAck {
+    pub(crate) fn for_test() -> (Self, oneshot::Receiver<Option<Value>>) {
+        let (tx, rx) = oneshot::channel();
+        (Self::new(tx, oneshot::channel().1), rx)
+    }
+}
+
 /// Reader 任务：独占 `FeishuWs`，循环收事件并按路由表分发。
 async fn reader_task(mut ws: FeishuWs, routes: Arc<Mutex<Routes>>, alive: Arc<AtomicBool>) {
     while let Some(ev) = ws.recv().await {
@@ -243,12 +296,7 @@ async fn reader_task(mut ws: FeishuWs, routes: Arc<Mutex<Routes>>, alive: Arc<At
                     .and_then(|c| c.get("open_message_id"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("");
-                let sink = if mid.is_empty() {
-                    None
-                } else {
-                    let r = routes.lock().unwrap();
-                    r.cards.get(mid).and_then(|rid| r.sinks.get(rid).cloned())
-                };
+                let sink = card_sink(&routes, mid);
                 // 转发给会话并带 oneshot 回执；超时等其裁决后回包（满足 3 秒）。会话回 Some(body)
                 // → 同步更新卡片（按钮丝滑变终态）；None / 孤儿 / 超时 → 空 ACK。
                 let (resp, write_complete) = match sink {
@@ -322,15 +370,40 @@ mod tests {
     use serde_json::json;
     use tokio::sync::oneshot;
 
-    #[test]
-    fn numbered_direct_messages_bypass_card_and_fallback_answers_on_macos() {
-        let router = std::sync::Arc::new(FsRouter {
+    fn test_router() -> std::sync::Arc<FsRouter> {
+        std::sync::Arc::new(FsRouter {
             app_id: "app".into(),
             routes: Default::default(),
             next_route: Default::default(),
             alive: Default::default(),
             task: Default::default(),
-        });
+        })
+    }
+
+    #[test]
+    fn replacing_card_routes_preserves_loose_messages_and_transferred_cards() {
+        let router = test_router();
+        let picker = router.register();
+        let watch = router.register();
+        picker.set_active(Some("transferred"), "user");
+        picker.set_active(Some("removed"), "");
+        watch.set_active(Some("transferred"), "");
+        watch.set_active(Some("other"), "another");
+        let cards = picker.card_routes();
+        cards.replace(&["transferred".into(), "new".into()]);
+
+        let routes = router.routes.lock().unwrap();
+        assert_eq!(routes.loose["user"], picker.route_id);
+        assert_eq!(routes.loose["another"], watch.route_id);
+        assert_eq!(routes.cards["other"], watch.route_id);
+        assert_eq!(routes.cards["transferred"], watch.route_id);
+        assert_eq!(routes.cards["new"], picker.route_id);
+        assert!(!routes.cards.contains_key("removed"));
+    }
+
+    #[test]
+    fn numbered_direct_messages_bypass_card_and_fallback_answers_on_macos() {
+        let router = test_router();
         let mut observer = router.observe_message();
         let mut question = router.register();
         for card in [Some("card"), None] {

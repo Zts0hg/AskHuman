@@ -2690,10 +2690,11 @@ impl AgentRegistry {
         let after_idle = checks.idle_check.is_some_and(|idle| idle < check);
         match state {
             ThreadState::Unverified => checks.idle_check = Some(check),
-            ThreadState::Working | ThreadState::Idle | ThreadState::HistoryUnavailable => {
-                checks.idle_check = None;
-            }
-            _ => {}
+            ThreadState::Working
+            | ThreadState::Idle
+            | ThreadState::HistoryUnavailable
+            | ThreadState::Unloaded => checks.idle_check = None,
+            ThreadState::Ambiguous | ThreadState::Mismatched => {}
         }
         checks.latest = Some((check, state));
         match (state, turn_id) {
@@ -2701,9 +2702,11 @@ impl AgentRegistry {
             // A later active reply without history starts new work after idle.
             // The same check's history can instead confirm the existing tool.
             (ThreadState::Working, None) if after_idle => inner.retire_codex_work(sid),
-            // The owner was idle and history can no longer confirm the old hook.
-            // Keep the veto until a new report, including the next turn's first tool.
-            (ThreadState::HistoryUnavailable, _) => inner.retire_codex_work(sid),
+            // An idle owner without usable history or an explicit unload ends the
+            // old work even if it never polled. A mismatched thread proves neither.
+            (ThreadState::HistoryUnavailable | ThreadState::Unloaded, _) => {
+                inner.retire_codex_work(sid);
+            }
             (ThreadState::Idle, Some(id)) => {
                 inner.retire_codex_work(sid);
                 remember_closed_turn(
@@ -2711,7 +2714,7 @@ impl AgentRegistry {
                     id,
                 );
             }
-            (ThreadState::Idle | ThreadState::Unloaded, _) => inner.end_codex_polls(sid),
+            (ThreadState::Idle, None) => inner.end_codex_polls(sid),
             _ => {}
         }
         // A daemon can exit before its next lifecycle save. Commit the observation
@@ -3642,6 +3645,7 @@ mod tests {
             ThreadState::Unverified,
             ThreadState::Idle,
             ThreadState::Unloaded,
+            ThreadState::Mismatched,
             ThreadState::Ambiguous,
         ] {
             let r = load_legacy_codex_work(&file);
@@ -3664,19 +3668,159 @@ mod tests {
             let next = AgentRegistry::load_file(&file, &[]);
             assert!(next.with_codex_work(sid, || ()).is_ok());
             // A queue veto alone does not prove that the old turn finished.
-            let saw_idle = matches!(state, ThreadState::Unverified | ThreadState::Idle);
+            let retired = matches!(
+                state,
+                ThreadState::Unverified | ThreadState::Idle | ThreadState::Unloaded
+            );
             assert_eq!(
                 next.with_codex_poll(sid, &observed("prior", None), |_, _| ())
                     .is_none(),
-                saw_idle,
+                retired,
                 "{state:?}"
             );
             assert_eq!(
                 next.with_codex_poll(sid, &observed("new", None), |_, _| ())
                     .is_some(),
-                saw_idle,
+                retired,
                 "{state:?}"
             );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_legacy_queue_veto_does_not_prove_a_codex_turn_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("agents.json");
+        drop(load_legacy_codex_work(&file));
+        let mut data: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        data["codexGuards"] = serde_json::json!({"stale": {"blocked": true, "closed": []}});
+        std::fs::write(&file, data.to_string()).unwrap();
+
+        let r = AgentRegistry::load_file(&file, &[]);
+        let sid = "stale";
+        assert!(r.with_codex_work(sid, || ()).is_err());
+        let check = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, check, ThreadState::Working, None));
+        assert!(r
+            .with_codex_poll(sid, &observed("prior", None), |_, _| ())
+            .is_some());
+        assert!(r
+            .with_codex_poll(sid, &observed("other", None), |_, _| ())
+            .is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mismatched_thread_cannot_retire_the_original_hook() {
+        let r = reg();
+        let sid = "cli";
+        r.upsert_working(AgentKind::Codex, sid, None, None);
+        let prior = observed("prior", None);
+        let turn = r.with_codex_poll(sid, &prior, |turn, _| turn).unwrap();
+        let check = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, check, ThreadState::Mismatched, None));
+        assert_eq!(r.with_codex_work(sid, || ()), Err(ThreadState::Mismatched));
+        let fresh = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, fresh, ThreadState::Unverified, None));
+        assert!(r.record_codex_check(sid, fresh, ThreadState::Working, Some("prior")));
+        let current = r.with_codex_poll(sid, &prior, |turn, _| turn).unwrap();
+        assert!(turn.ptr_eq(&current));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn an_unloaded_turn_cannot_claim_input_after_an_unidentified_active_reply() {
+        use crate::agents::codex_cli::{
+            active_target_fixture, inspect_threads, missing_target_fixture, submit_idle,
+            SubmitOutcome,
+        };
+        use crate::agents::interject::{InterjectStore, PollOutcome, WaitOutcome};
+
+        for (held, restart) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (home, server, sid) = missing_target_fixture(true);
+            let file = home.path().join("agents.json");
+            let mut r = AgentRegistry::load_file(&file, &[]);
+            let queue = InterjectStore::load_from(&home.path().join("queue.json"));
+            let prior = observed("prior", None);
+            assert!(
+                r.apply_observed(
+                    AgentKind::Codex,
+                    LifecycleEvent::TurnStart,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    Some(&prior)
+                )
+                .accepted
+            );
+            r.persist();
+            let waiting = held.then(|| {
+                queue.composer_opened(sid);
+                r.with_codex_poll(sid, &prior, |turn, _| {
+                    let PollOutcome::Hold(rx) = queue.poll_for_turn(sid, turn.clone()) else {
+                        panic!("the old tool should wait");
+                    };
+                    (turn, rx)
+                })
+                .unwrap()
+            });
+
+            inspect_threads(
+                &[home.path().to_owned()],
+                &[sid.to_owned()],
+                |id| r.begin_codex_check(id).unwrap(),
+                |id, check, state, turn| assert!(r.record_codex_check(id, check, state, turn)),
+            )
+            .await;
+            server.await.unwrap();
+            assert_eq!(r.with_codex_work(sid, || ()), Err(ThreadState::Unloaded));
+            if let Some((turn, mut rx)) = waiting {
+                assert_eq!(turn.strong_count(), 0);
+                queue.composer_closed(sid);
+                assert!(matches!(rx.try_recv(), Ok(WaitOutcome::Release)));
+            }
+            if restart {
+                r = AgentRegistry::load_file(&file, &[]);
+                assert!(r.with_codex_work(sid, || ()).is_err());
+            }
+
+            // Both lifecycle hooks were lost. The active reply supplies no turn ID.
+            let (active, server, _) = active_target_fixture();
+            let outcome = submit_idle(
+                &[active.path().to_owned()],
+                sid,
+                "queued",
+                || r.begin_codex_check(sid).unwrap(),
+                |check, state, turn| {
+                    assert_eq!((state, turn), (ThreadState::Working, None));
+                    assert!(r.record_codex_check(sid, check, state, turn));
+                    Ok(())
+                },
+                |_, _| panic!("an active thread cannot start an idle submission"),
+            )
+            .await;
+            server.await.unwrap();
+            assert!(matches!(outcome, Err(SubmitOutcome::Working)));
+            let append = r
+                .with_codex_work(sid, || queue.reserve_feishu_append())
+                .unwrap();
+            let (_, ack) = append(sid, "queued", "owner").unwrap();
+            assert!(ack.is_none());
+            let poll = |report: &Observation| {
+                r.with_codex_poll(sid, report, |turn, _| queue.poll_for_turn(sid, turn))
+            };
+            assert!(poll(&prior).is_none());
+            let mut next = observed("next", None);
+            next.tool_started = true;
+            let Some(PollOutcome::Message { delivery, .. }) = poll(&next) else {
+                panic!("the new first tool should receive the input");
+            };
+            assert_eq!(delivery.text, "queued");
+            assert!(queue.checkpoint_hook(sid, &delivery));
+            drop(delivery);
+            assert!(matches!(poll(&next), Some(PollOutcome::None)));
         }
     }
 

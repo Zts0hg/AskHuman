@@ -593,6 +593,28 @@ async fn a_failed_initial_read_neither_proves_idle_nor_replaces_a_work_check() {
 }
 
 #[tokio::test]
+async fn only_a_matching_cli_thread_can_confirm_an_unload() {
+    for (field, value, expected) in [
+        ("id", json!("other"), ThreadState::Mismatched),
+        ("originator", json!("other"), ThreadState::Mismatched),
+        ("source", json!("exec"), ThreadState::Mismatched),
+        ("parentThreadId", json!("parent"), ThreadState::Mismatched),
+        ("source", json!("cli"), ThreadState::Unloaded),
+        ("source", json!("vscode"), ThreadState::Unloaded),
+    ] {
+        let mut target = metadata();
+        target.1["thread"]["status"]["type"] = json!("notLoaded");
+        target.1["thread"][field] = value;
+        let steps = vec![loaded(), target];
+        let (home, server) = fixture(steps.clone());
+        let states = inspect_threads(&[home.path().to_owned()], &[SID.to_owned()]).await;
+        server.await.unwrap();
+        assert_eq!(states.get(SID), Some(&expected), "{field}");
+        check(steps, SubmitOutcome::Unloaded).await;
+    }
+}
+
+#[tokio::test]
 async fn idle_without_input_permission_cannot_support_stale_work() {
     let mut denied = metadata();
     denied.1["thread"]["canAcceptDirectInput"] = json!(false);

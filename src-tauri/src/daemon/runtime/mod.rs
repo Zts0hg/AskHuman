@@ -846,6 +846,7 @@ struct WatchRouteHandle {
 /// 路由任务绑定的 Router 弱引用（按渠道类型分列，用于「同一存活 Router」比对）。
 enum WatchRouterRef {
     Feishu(std::sync::Weak<FsRouter>),
+    FeishuSelect(std::sync::Weak<FsRouter>, crate::feishu::router::CardRoutes),
     Telegram(std::sync::Weak<TgRouter>),
     Slack(std::sync::Weak<SlRouter>),
     DingTalk(std::sync::Weak<DdRouter>),
@@ -855,7 +856,10 @@ impl WatchRouterRef {
     /// 是否仍绑定同一个存活的 Router 实例。
     fn is_same_alive(&self, ch: &WatchChannelRouter) -> bool {
         match (self, ch) {
-            (WatchRouterRef::Feishu(w), WatchChannelRouter::Feishu(r)) => w
+            (
+                WatchRouterRef::Feishu(w) | WatchRouterRef::FeishuSelect(w, _),
+                WatchChannelRouter::Feishu(r),
+            ) => w
                 .upgrade()
                 .map(|x| Arc::ptr_eq(&x, r) && x.is_alive())
                 .unwrap_or(false),
