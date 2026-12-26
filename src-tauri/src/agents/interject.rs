@@ -334,12 +334,17 @@ impl Entry {
         Vec::new()
     }
 
-    /// A non-Codex reader may consume the ordinary part of a mixed queue.
-    /// Never spend the numbered sender's receipt on that partial read.
-    fn take_ordinary_receipts(&mut self, removed: &[InterjectEntry]) -> Vec<String> {
+    /// Settle ordinary channels when the last ordinary item is consumed,
+    /// even if a numbered append arrived after the answer snapshot.
+    fn take_partial_receipts(&mut self, removed: &[InterjectEntry]) -> Vec<String> {
         if self.entries.iter().any(|item| item.feishu_owner.is_none()) {
+            if removed.iter().any(|item| item.feishu_owner.is_some()) {
+                return self.take_feishu_receipt();
+            }
             return Vec::new();
         }
+        // Only numbered input remains. Keep its receipt separate from any
+        // unnumbered Feishu message in the consumed batch.
         let mut channels: Vec<_> = self
             .receipt_channels
             .extract_if(.., |ch| ch != "feishu")
@@ -639,12 +644,12 @@ impl InterjectStore {
                     .into_iter()
                     .filter(|c| !c.trim().is_empty())
                     .collect();
-                if entries.len() < before
-                    && !entries
+                if entries.len() < before {
+                    let ordinary = entries.iter().any(|entry| entry.feishu_owner.is_none());
+                    let feishu = entries
                         .iter()
-                        .any(|entry| entry.feishu_owner.is_some() || entry.unscoped_feishu)
-                {
-                    receipt_channels.retain(|ch| ch != "feishu");
+                        .any(|entry| entry.feishu_owner.is_some() || entry.unscoped_feishu);
+                    receipt_channels.retain(|ch| if ch == "feishu" { feishu } else { ordinary });
                 }
                 map.insert(
                     sid,
@@ -1396,12 +1401,8 @@ impl InterjectStore {
         }
         let channels = if entry.entries.is_empty() {
             std::mem::take(&mut entry.receipt_channels)
-        } else if scope == QueueScope::Ordinary {
-            entry.take_ordinary_receipts(&removed)
-        } else if removed.iter().any(|e| e.feishu_owner.is_some()) {
-            entry.take_feishu_receipt()
         } else {
-            Vec::new()
+            entry.take_partial_receipts(&removed)
         };
         let receipts = ReadReceipts::for_batch(channels, removed.iter());
         if entry.is_empty() {
@@ -1469,7 +1470,7 @@ impl InterjectStore {
             if ordinary.is_empty() {
                 return PollOutcome::None;
             }
-            let receipt_channels = e.take_ordinary_receipts(&ordinary);
+            let receipt_channels = e.take_partial_receipts(&ordinary);
             return PollOutcome::Message {
                 delivery: e.track(ordinary),
                 receipt_channels,
@@ -2128,6 +2129,74 @@ mod tests {
         assert_eq!(read.channels, ["feishu", "slack"]);
         assert_eq!(read.feishu_owners, HashSet::from(["owner".into()]));
         assert!(queue.remove_delivered("s", scope, &ids).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codex_answer_settles_ordinary_receipts_before_later_numbered_input() {
+        for unnumbered_feishu in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let queue = InterjectStore::at(dir.path().join("queue.json"));
+            queue.append("s", "first", vec![], Some("slack"));
+            let mut expected = vec!["slack"];
+            if unnumbered_feishu {
+                queue.append("s", "legacy", vec![], Some("feishu"));
+                expected.push("feishu");
+            }
+            let guard = Arc::new(());
+            let ids: Vec<_> = queue
+                .snapshot_for_answer("s", Arc::downgrade(&guard))
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            queue.append_feishu("s", "later", "new");
+            let read = queue
+                .remove_delivered("s", QueueScope::Codex, &ids)
+                .unwrap();
+            assert_eq!(read.channels, expected);
+            assert!(read.feishu_owners.is_empty());
+            drop(guard);
+            let batch = queue.take_idle_feishu("s", "new").unwrap().unwrap();
+            assert_eq!(batch.text, "later");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mixed_answer_settles_only_its_own_receipts_before_later_numbered_input() {
+        for restart in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let queue = InterjectStore::at(path.clone());
+            queue.append("s", "ordinary", vec![], Some("ios:phone"));
+            queue.append_feishu("s", "first", "old");
+            let guard = Arc::new(());
+            let owner = Arc::downgrade(&guard);
+            let ids: Vec<_> = queue
+                .snapshot_for_answer("s", owner.clone())
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            assert!(queue.checkpoint_answer("s", &owner, &ids, "request"));
+            queue.reserve_feishu_append()("s", "later", "new").unwrap();
+            let queue = if restart {
+                InterjectStore::load_reconciled(&path, |request| {
+                    assert_eq!(request, "request");
+                    Ok(ids.clone())
+                })
+            } else {
+                let read = queue
+                    .remove_delivered("s", QueueScope::Codex, &ids)
+                    .unwrap();
+                assert_eq!(read.channels, ["ios:phone"]);
+                assert_eq!(read.feishu_owners, HashSet::from(["old".into()]));
+                queue
+            };
+            drop(guard);
+            assert!(queue.take_idle_feishu("s", "old").is_err());
+            let batch = queue.take_idle_feishu("s", "new").unwrap().unwrap();
+            assert_eq!(batch.text, "later");
+        }
     }
 
     #[cfg(target_os = "macos")]
