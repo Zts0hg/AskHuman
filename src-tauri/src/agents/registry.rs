@@ -756,22 +756,29 @@ impl AgentRegistry {
             if inner.record(AgentKind::Codex, sid).is_none() {
                 continue;
             }
-            if guard.blocked {
-                // Check zero predates every check issued by this daemon. Restore the
-                // veto, never an idle result or an in-flight operation from the old one.
-                inner.codex_checks.insert(
-                    sid.clone(),
-                    CodexChecks {
-                        first: 0,
-                        latest: Some((0, ThreadState::Unverified)),
-                        idle_check: guard.idle_observed.then_some(0),
-                    },
-                );
-            }
             if !guard.closed.is_empty() {
                 inner
                     .closed_codex_turns
                     .insert(sid.clone(), guard.closed.clone());
+            }
+            if guard.blocked {
+                // Check zero predates every check issued by this daemon. Restore the
+                // veto, never an idle result or an in-flight operation from the old one.
+                let state = if guard.idle_observed {
+                    // No history reply can still confirm the previous turn after restart.
+                    inner.retire_codex_work(sid);
+                    ThreadState::HistoryUnavailable
+                } else {
+                    ThreadState::Unverified
+                };
+                inner.codex_checks.insert(
+                    sid.clone(),
+                    CodexChecks {
+                        first: 0,
+                        latest: Some((0, state)),
+                        idle_check: None,
+                    },
+                );
             }
         }
         let Inner { active, ended, .. } = &mut *inner;
@@ -2683,7 +2690,9 @@ impl AgentRegistry {
         let after_idle = checks.idle_check.is_some_and(|idle| idle < check);
         match state {
             ThreadState::Unverified => checks.idle_check = Some(check),
-            ThreadState::Working | ThreadState::Idle => checks.idle_check = None,
+            ThreadState::Working | ThreadState::Idle | ThreadState::HistoryUnavailable => {
+                checks.idle_check = None;
+            }
             _ => {}
         }
         checks.latest = Some((check, state));
@@ -2692,6 +2701,9 @@ impl AgentRegistry {
             // A later active reply without history starts new work after idle.
             // The same check's history can instead confirm the existing tool.
             (ThreadState::Working, None) if after_idle => inner.retire_codex_work(sid),
+            // The owner was idle and history can no longer confirm the old hook.
+            // Keep the veto until a new report, including the next turn's first tool.
+            (ThreadState::HistoryUnavailable, _) => inner.retire_codex_work(sid),
             (ThreadState::Idle, Some(id)) => {
                 inner.retire_codex_work(sid);
                 remember_closed_turn(
@@ -3670,6 +3682,29 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_restart_finishes_an_interrupted_idle_check_without_authorizing_input() {
+        for state in [ThreadState::Unverified, ThreadState::HistoryUnavailable] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("agents.json");
+            let r = load_legacy_codex_work(&file);
+            let sid = "stale";
+            let check = r.begin_codex_check(sid).unwrap();
+            assert!(r.record_codex_check(sid, check, state, None));
+            drop(r);
+
+            let restored = AgentRegistry::load_file(&file, &[]);
+            let poll = |id| restored.with_codex_poll(sid, &observed(id, None), |_, _| ());
+            assert!(restored.with_codex_work(sid, || ()).is_err());
+            assert!(poll("prior").is_none(), "{state:?}");
+            assert!(restored.with_codex_work(sid, || ()).is_err());
+            assert!(poll("current").is_some());
+            assert!(restored.with_codex_work(sid, || ()).is_ok());
+            assert!(poll("prior").is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn codex_checks_do_not_flush_activity_and_shutdown_keeps_the_latest_work() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("agents.json");
@@ -3958,6 +3993,87 @@ mod tests {
         assert!(matches!(poll(&current), Some((PollOutcome::None, _))));
         assert!(r.record_codex_check(sid, fresh, ThreadState::Idle, Some("current")));
         assert!(poll(&current).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn unavailable_history_retires_the_old_hook_before_the_next_first_tool() {
+        use crate::agents::codex_cli::{incomplete_idle_fixture, inspect_threads};
+        use crate::agents::interject::{InterjectStore, PollOutcome, WaitOutcome};
+
+        for (held, malformed) in [(false, false), (true, false), (true, true)] {
+            let (home, server, sid) = incomplete_idle_fixture(malformed);
+            let r = reg();
+            let queue = InterjectStore::load_from(&home.path().join("queue.json"));
+            let prior = observed("prior", None);
+            let mut next = observed("next", None);
+            next.tool_started = true;
+            assert!(
+                r.apply_observed(
+                    AgentKind::Codex,
+                    LifecycleEvent::TurnStart,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    Some(&prior)
+                )
+                .accepted
+            );
+            let poll = |report: &Observation| {
+                r.with_codex_poll(sid, report, |turn, _| queue.poll_for_turn(sid, turn))
+            };
+            let waiting = held.then(|| {
+                queue.composer_opened(sid);
+                let Some(PollOutcome::Hold(rx)) = poll(&prior) else {
+                    panic!("the old hook should wait");
+                };
+                rx
+            });
+            let append = r
+                .with_codex_work(sid, || queue.reserve_feishu_append())
+                .unwrap();
+            let (_, ack) = append(sid, "queued", "owner").unwrap();
+            assert_eq!(ack.is_some(), held);
+
+            inspect_threads(
+                &[home.path().to_owned()],
+                &[sid.to_owned()],
+                |id| r.begin_codex_check(id).unwrap(),
+                |id, check, state, turn| {
+                    assert!(r.record_codex_check(id, check, state, turn));
+                    if state == ThreadState::Unverified {
+                        assert!(poll(&next).is_none());
+                    }
+                },
+            )
+            .await;
+            server.await.unwrap();
+            assert!(matches!(
+                r.with_codex_work(sid, || ()),
+                Err(ThreadState::HistoryUnavailable)
+            ));
+            if let Some(mut rx) = waiting {
+                // The append already notified the hook. Its delayed wake must not take the batch.
+                let WaitOutcome::Feishu { id, turn, .. } = rx.try_recv().unwrap() else {
+                    panic!("the original append should have woken the hook");
+                };
+                assert_eq!(turn.strong_count(), 0);
+                assert!(queue.take_held_feishu(sid, &id, turn).is_none());
+                queue.composer_closed(sid);
+            }
+            assert!(poll(&prior).is_none());
+            assert!(r.with_codex_work(sid, || ()).is_err());
+            let Some(PollOutcome::Message { delivery, .. }) = poll(&next) else {
+                panic!("the next tool should receive the old input");
+            };
+            assert_eq!(delivery.text, "queued");
+            assert!(queue.checkpoint_hook(sid, &delivery));
+            drop(delivery);
+            assert!(matches!(poll(&next), Some(PollOutcome::None)));
+            assert!(poll(&prior).is_none());
+            assert!(r.with_codex_work(sid, || ()).is_ok());
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -155,8 +155,10 @@ impl Profiles {
 /// Preserve explicit evidence from the service for the lifetime of its work report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThreadState {
-    /// The owner reported idle, but input readiness is not yet established.
+    /// The owner reported idle and its last turn is still being checked.
     Unverified,
+    /// The idle observation stands, but no usable history can authorize input.
+    HistoryUnavailable,
     Ambiguous,
     Idle,
     Working,
@@ -245,7 +247,7 @@ async fn preflight(
             match reason {
                 SubmitOutcome::Working => ThreadState::Working,
                 SubmitOutcome::Unloaded => ThreadState::Unloaded,
-                _ => ThreadState::Unverified,
+                _ => ThreadState::HistoryUnavailable,
             },
             None,
         )?;
@@ -254,10 +256,8 @@ async fn preflight(
     // An idle TUI already contradicts stale work. Do not let a concurrent command
     // enqueue against that report while history is pending, missing or malformed.
     observe(ThreadState::Unverified, None)?;
-    let previous = latest_turn(server, sid, "notLoaded")
-        .await
-        .ok_or(SubmitOutcome::Unavailable)?;
-    match turn_identity(&previous) {
+    let previous = latest_turn(server, sid, "notLoaded").await;
+    match previous.as_ref().and_then(turn_identity) {
         Some((id, TurnState::Finished)) => {
             observe(ThreadState::Idle, Some(id))?;
             Ok(id.to_owned())
@@ -267,7 +267,16 @@ async fn preflight(
             observe(ThreadState::Working, Some(id))?;
             Err(SubmitOutcome::Working)
         }
-        None => Err(SubmitOutcome::Rejected),
+        None => {
+            // Finish the observation even on a disconnected or malformed read.
+            // Only a valid history response could still identify a running turn.
+            observe(ThreadState::HistoryUnavailable, None)?;
+            Err(if previous.is_some() {
+                SubmitOutcome::Rejected
+            } else {
+                SubmitOutcome::Unavailable
+            })
+        }
     }
 }
 
