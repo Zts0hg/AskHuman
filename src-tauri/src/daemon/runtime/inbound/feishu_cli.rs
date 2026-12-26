@@ -229,7 +229,7 @@ fn claim(root: &Path, app: &str, sender: &str, id: &str) -> std::io::Result<bool
     }
 }
 
-fn authorized(event: &Value, config: &AppConfig) -> bool {
+pub(super) fn authorized(event: &Value, config: &AppConfig) -> bool {
     let bot = &config.channels.feishu;
     bot.enabled
         && !bot.app_id.trim().is_empty()
@@ -303,12 +303,8 @@ async fn dispatch_in(
     lang: Lang,
     (claims, profiles): (&Path, impl Fn(&str) -> Homes),
 ) -> Handled {
-    let still_authorized = || {
-        let current = state.config_snapshot();
-        current.channels.feishu.app_id == config.channels.feishu.app_id
-            && authorized(event, &current)
-    };
-    if !authorized(event, config) || !still_authorized() {
+    let still_authorized = || super::feishu_command_current(state, config, event);
+    if !still_authorized() {
         return Handled::Silent;
     }
     let bot = &config.channels.feishu;
@@ -2177,23 +2173,8 @@ mod tests {
         };
         assert_eq!(receipt_channels, ["feishu"]);
         assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
-        // Prevent even a loopback connection in the detached receipt sender.
-        state
-            .config
-            .lock()
-            .unwrap()
-            .channels
-            .feishu
-            .app_secret
-            .clear();
-        spawn_read_receipts(
-            &state,
-            sid,
-            delivery.read_receipts(receipt_channels),
-            Vec::new(),
-        );
+        let consumed = delivery.read_receipts(receipt_channels);
         drop(delivery);
-        assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
 
         state.config.lock().unwrap().channels.feishu.enabled = false;
         assert!(matches!(send("revoked").await, Handled::Silent));
@@ -2224,6 +2205,19 @@ mod tests {
             crate::i18n::tr(Lang::En, "autoChannel.msgDeliveredNow")
         );
         assert_eq!(state.interject.pending_count(sid), 0);
+        assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+
+        // Do not change credentials during the dispatch under test. Suppress even
+        // a loopback connection before starting the detached read notification.
+        state
+            .config
+            .lock()
+            .unwrap()
+            .channels
+            .feishu
+            .app_secret
+            .clear();
+        spawn_read_receipts(&state, sid, consumed, Vec::new());
         assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
     }
 
