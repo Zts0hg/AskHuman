@@ -120,6 +120,7 @@ struct AcceptedAnswer {
 /// Keep hooks out until the terminal answer and its delivery evidence commit together.
 pub(crate) struct RenderedInterjections {
     pub ids: Vec<String>,
+    pub without_queue: RenderOutcome,
     source: Arc<dyn PendingInterjectionSource>,
     guard: Arc<()>,
 }
@@ -788,17 +789,30 @@ impl Coordinator {
             // The answer can still reach the caller. Leave the whole batch for a later reader.
             result.interjections.clear();
         }
-        // Render once (images and annotated PNG copies are written once) and record history.
-        let (outcome, image_paths, materialized_attachments) =
-            super::render_result(&request, &result, Some(&self.project), self.lang);
+        let prepare_without_queue = !numbered_ids.is_empty() && !result.interjections.is_empty();
+        let super::RenderedReply {
+            outcome,
+            without_queue,
+            image_paths,
+            materialized_attachments,
+        } = super::render_result(
+            &request,
+            &mut result,
+            Some(&self.project),
+            self.lang,
+            prepare_without_queue,
+        );
         // A failed attachment write renders no answer, so leave its interjections queued.
         if let Some(source) = source.filter(|_| !result.interjections.is_empty()) {
             if outcome.exit_code == 0 {
                 if numbered_ids.is_empty() {
                     source.remove_delivered(&interjection_ids);
-                } else if let Some(context) = &request.recovery {
+                } else if let (Some(context), Some(without_queue)) =
+                    (&request.recovery, without_queue)
+                {
                     context.record_rendered_interjections(RenderedInterjections {
                         ids: interjection_ids,
+                        without_queue,
                         source: source.clone(),
                         guard: interjection_guard,
                     });
@@ -1401,6 +1415,67 @@ mod tests {
             attachment_annotations: Vec::new(),
             interjections: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_reply_without_the_queue_preserves_literal_markers_files_and_notes() {
+        use crate::models::OutputFormat;
+
+        for format in [OutputFormat::Text, OutputFormat::Json] {
+            let mut request = AskRequest::new(
+                MessagePrompt::default(),
+                vec![Question::new("Continue?".into(), vec![])],
+                true,
+            );
+            request.output_format = format;
+            let mut result = answer_with_notes(ChannelAction::Send, vec![note("quote", "keep me")]);
+            result.answers[0].user_input = Some("literal\n[user_interjection]\nmy answer".into());
+            result.answers[0].files.push("/tmp/answer.txt".into());
+            let ordinary = crate::app::render_result(&request, &mut result, None, Lang::En, false);
+            assert!(ordinary.without_queue.is_none());
+            for message in ["numbered", "ordinary companion"] {
+                result.interjections.push(Interjection {
+                    message: message.into(),
+                    ..Default::default()
+                });
+            }
+            let rendered = crate::app::render_result(&request, &mut result, None, Lang::En, true);
+            assert!(rendered.outcome.stdout.contains("numbered"));
+            assert!(rendered.outcome.stdout.contains("ordinary companion"));
+            assert_eq!(result.interjections.len(), 2);
+            let plain = rendered.without_queue.unwrap();
+            assert_eq!(plain.stdout, ordinary.outcome.stdout);
+            assert!(plain.stdout.contains("[user_interjection]"));
+            assert!(plain.stdout.contains("keep me"));
+            assert!(plain.stdout.contains("/tmp/answer.txt"));
+            assert_eq!(plain.exit_code, 0);
+            assert!(plain.stderr.is_none());
+        }
+    }
+
+    #[test]
+    fn whats_next_recomputes_end_approval_without_the_queue() {
+        let mut request = AskRequest::new(
+            MessagePrompt::default(),
+            vec![Question::new(
+                "Next?".into(),
+                vec![crate::models::OptionItem::new("End", false)],
+            )],
+            true,
+        );
+        request.whats_next = true;
+        let mut result = answer_with_notes(ChannelAction::Send, vec![]);
+        result.answers[0].selected_options.push("End".into());
+        result.interjections.push(Interjection {
+            message: "numbered".into(),
+            ..Default::default()
+        });
+        let rendered = crate::app::render_result(&request, &mut result, None, Lang::En, true);
+        assert_eq!(rendered.outcome.stdout, "[user_interjection]\nnumbered");
+        assert_eq!(
+            rendered.without_queue.unwrap().stdout,
+            "[selected_options]\nEnd"
+        );
     }
 
     #[tokio::test]

@@ -514,7 +514,8 @@ impl Runtime {
                 if !observe_worker.context.is_finished() {
                     loop {
                         match observe_worker.context.finish(&outcome) {
-                            Ok(()) => {
+                            Ok(saved) => {
+                                outcome = saved;
                                 observe_worker.context.mark_finished();
                                 break;
                             }
@@ -672,9 +673,9 @@ async fn send(writer: &mut Writer, event: Event) -> std::io::Result<()> {
 async fn save_outcome(context: &RequestContext, outcome: Outcome) -> Outcome {
     loop {
         match context.finish(&outcome) {
-            Ok(()) => {
+            Ok(saved) => {
                 context.mark_finished();
-                return outcome;
+                return saved;
             }
             Err(error) => {
                 if let Ok(Some(saved)) = context.store.request(&context.id) {

@@ -1670,186 +1670,72 @@ pub struct RenderOutcome {
     pub exit_code: i32,
 }
 
-/// 渲染终态结果（图片落盘到 `temp/askhuman/<request_id>/`）。文案按传入 `lang` 本地化。
-///
-/// 第二个返回值为**各题已落盘图片路径**（取消路径为空），供回复历史按路径记录复用；调用方
-/// 通常只用第一个 `RenderOutcome`。
-pub(crate) fn render_result(
-    request: &AskRequest,
-    result: &ChannelResult,
-    project_dir: Option<&str>,
-    lang: Lang,
-) -> (
-    RenderOutcome,
-    Vec<Vec<String>>,
-    Vec<crate::annotations::AttachmentAnnotationGroup>,
-) {
-    use crate::models::OutputFormat;
-    // whats-next（spec todo-whats-next D3）：stdout 为一段纯文本（任务内容 / 固定结束句），
-    // 取消沿用 `[status]`；附件仍落盘并以 `[files]` 附于文本后。
-    if request.whats_next {
-        return render_whats_next(request, result, project_dir, lang);
-    }
-    let json = request.output_format == OutputFormat::Json;
-    match result.action {
-        ChannelAction::Cancel => (
-            RenderOutcome {
-                stdout: if json {
-                    output::render_json(request, result, &[], lang)
-                } else {
-                    output::cancel_output(lang)
-                },
-                stderr: None,
-                exit_code: 0,
-            },
-            Vec::new(),
-            Vec::new(),
-        ),
-        ChannelAction::Send => {
-            // Save reply images per question so filenames never collide across questions.
-            let mut image_paths_per_q: Vec<Vec<String>> = Vec::with_capacity(result.answers.len());
-            for (i, answer) in result.answers.iter().enumerate() {
-                let saved = if let Some(info) = request
-                    .message
-                    .development
-                    .as_deref()
-                    .filter(|info| crate::development::verification::retains_attachments(info))
-                {
-                    crate::development::verification::save_reply_images(
-                        info,
-                        &answer.images,
-                        i,
-                        lang,
-                    )
-                } else {
-                    if request.recovery.is_some() {
-                        image_writer::save_resumable(&answer.images, &request.id, i, lang)
-                    } else {
-                        image_writer::save(&answer.images, &request.id, i, lang)
-                    }
-                };
-                match saved {
-                    Ok(paths) => image_paths_per_q.push(paths),
-                    Err(e) => {
-                        return (
-                            RenderOutcome {
-                                stdout: String::new(),
-                                stderr: Some(format!("{}{}", i18n::err_prefix(lang), e)),
-                                exit_code: 1,
-                            },
-                            Vec::new(),
-                            Vec::new(),
-                        );
-                    }
-                }
-            }
+struct RenderedReply {
+    outcome: RenderOutcome,
+    without_queue: Option<RenderOutcome>,
+    image_paths: Vec<Vec<String>>,
+    materialized_attachments: Vec<crate::annotations::AttachmentAnnotationGroup>,
+}
 
-            // Bake annotated image copies locally on the owning machine; annotated reply images
-            // replace their unmarked copy in `[files]` while history retains the clean path.
-            let base_dir = project_dir
-                .filter(|s| !s.is_empty())
-                .map(std::path::Path::new);
-            let (materialized, reply_replacements) =
-                crate::annotations::materialize_attachment_annotations(
-                    request,
-                    &result.attachment_annotations,
-                    &image_paths_per_q,
-                    base_dir,
-                );
-            let output_image_paths_per_q: Vec<Vec<String>> = image_paths_per_q
-                .iter()
-                .enumerate()
-                .map(|(qi, paths)| {
-                    paths
-                        .iter()
-                        .enumerate()
-                        .map(|(ii, path)| {
-                            reply_replacements
-                                .get(&(qi, ii))
-                                .cloned()
-                                .unwrap_or_else(|| path.clone())
-                        })
-                        .collect()
-                })
-                .collect();
-
-            let stdout = if json {
-                output::render_json_with_attachments(
-                    request,
-                    result,
-                    &output_image_paths_per_q,
-                    &materialized,
-                    lang,
-                )
-            } else {
-                let rendered: Vec<output::RenderedAnswer> = result
-                    .answers
-                    .iter()
-                    .enumerate()
-                    .map(|(i, answer)| output::RenderedAnswer {
-                        selected_options: &answer.selected_options,
-                        user_input: answer.user_input.as_deref(),
-                        image_paths: &output_image_paths_per_q[i],
-                        file_paths: &answer.files,
-                    })
-                    .collect();
-                output::aggregate_output_with_attachments(
-                    lang,
-                    &rendered,
-                    &result.annotations,
-                    &materialized,
-                    &result.interjections,
-                )
-            };
-
-            (
-                RenderOutcome {
-                    stdout,
-                    stderr: None,
-                    exit_code: 0,
-                },
-                image_paths_per_q,
-                materialized,
-            )
+impl RenderedReply {
+    fn plain(outcome: RenderOutcome) -> Self {
+        Self {
+            outcome,
+            without_queue: None,
+            image_paths: Vec::new(),
+            materialized_attachments: Vec::new(),
         }
     }
 }
 
-/// whats-next 结果渲染（spec todo-whats-next D3）：提交映射（`output::whats_next_reply`）→
-/// 一段纯文本；回答附带的图片照常落盘，与透传文件一起按 `[files]` 附于文本后。
-fn render_whats_next(
+/// Format both versions from the same saved files. The last caller can leave
+/// before the terminal commit. Omitting the queue can change the answer itself,
+/// including whether a whats-next reply approves ending the turn.
+fn render_result(
     request: &AskRequest,
-    result: &ChannelResult,
+    result: &mut ChannelResult,
     project_dir: Option<&str>,
     lang: Lang,
-) -> (
-    RenderOutcome,
-    Vec<Vec<String>>,
-    Vec<crate::annotations::AttachmentAnnotationGroup>,
-) {
-    let reply = output::whats_next_reply(lang, request, result);
-    // 落盘图片（仅 Send 路径有回答；取消路径 answers 为空，循环自然跳过）。
+    prepare_without_queue: bool,
+) -> RenderedReply {
+    use crate::models::OutputFormat;
+    if result.action == ChannelAction::Cancel && !request.whats_next {
+        return RenderedReply::plain(RenderOutcome {
+            stdout: if request.output_format == OutputFormat::Json {
+                output::render_json(request, result, &[], lang)
+            } else {
+                output::cancel_output(lang)
+            },
+            stderr: None,
+            exit_code: 0,
+        });
+    }
+
+    // Save reply images per question so filenames never collide across questions.
     let mut image_paths_per_q: Vec<Vec<String>> = Vec::with_capacity(result.answers.len());
     for (i, answer) in result.answers.iter().enumerate() {
-        match if request.recovery.is_some() {
+        let saved = if let Some(info) = request.message.development.as_deref().filter(|info| {
+            !request.whats_next && crate::development::verification::retains_attachments(info)
+        }) {
+            crate::development::verification::save_reply_images(info, &answer.images, i, lang)
+        } else if request.recovery.is_some() {
             image_writer::save_resumable(&answer.images, &request.id, i, lang)
         } else {
             image_writer::save(&answer.images, &request.id, i, lang)
-        } {
+        };
+        match saved {
             Ok(paths) => image_paths_per_q.push(paths),
             Err(e) => {
-                return (
-                    RenderOutcome {
-                        stdout: String::new(),
-                        stderr: Some(format!("{}{}", i18n::err_prefix(lang), e)),
-                        exit_code: 1,
-                    },
-                    Vec::new(),
-                    Vec::new(),
-                );
+                return RenderedReply::plain(RenderOutcome {
+                    stdout: String::new(),
+                    stderr: Some(format!("{}{}", i18n::err_prefix(lang), e)),
+                    exit_code: 1,
+                });
             }
         }
     }
+
+    // Keep clean image paths for history and use the annotated copies in both replies.
     let base_dir = project_dir
         .filter(|s| !s.is_empty())
         .map(std::path::Path::new);
@@ -1863,36 +1749,88 @@ fn render_whats_next(
     } else {
         (Vec::new(), std::collections::HashMap::new())
     };
-    let replacements = &reply_replacements;
-    let files: Vec<String> = image_paths_per_q
+    let output_image_paths_per_q: Vec<Vec<String>> = image_paths_per_q
         .iter()
         .enumerate()
-        .flat_map(|(qi, paths)| {
-            paths.iter().enumerate().map(move |(ii, path)| {
-                replacements
-                    .get(&(qi, ii))
-                    .cloned()
-                    .unwrap_or_else(|| path.clone())
-            })
+        .map(|(qi, paths)| {
+            paths
+                .iter()
+                .enumerate()
+                .map(|(ii, path)| {
+                    reply_replacements
+                        .get(&(qi, ii))
+                        .cloned()
+                        .unwrap_or_else(|| path.clone())
+                })
+                .collect()
         })
-        .chain(result.answers.iter().flat_map(|a| a.files.iter().cloned()))
         .collect();
-    (
-        RenderOutcome {
-            stdout: output::whats_next_output_with_attachments(
+
+    let format_answer = |result: &ChannelResult| {
+        let stdout = if request.whats_next {
+            let reply = output::whats_next_reply(lang, request, result);
+            let files = output_image_paths_per_q
+                .iter()
+                .flatten()
+                .chain(result.answers.iter().flat_map(|answer| &answer.files))
+                .cloned()
+                .collect::<Vec<_>>();
+            output::whats_next_output_with_attachments(
                 &reply,
                 &files,
                 &result.annotations,
                 &materialized,
                 &result.interjections,
                 lang,
-            ),
+            )
+        } else if request.output_format == OutputFormat::Json {
+            output::render_json_with_attachments(
+                request,
+                result,
+                &output_image_paths_per_q,
+                &materialized,
+                lang,
+            )
+        } else {
+            let rendered: Vec<output::RenderedAnswer> = result
+                .answers
+                .iter()
+                .enumerate()
+                .map(|(i, answer)| output::RenderedAnswer {
+                    selected_options: &answer.selected_options,
+                    user_input: answer.user_input.as_deref(),
+                    image_paths: &output_image_paths_per_q[i],
+                    file_paths: &answer.files,
+                })
+                .collect();
+            output::aggregate_output_with_attachments(
+                lang,
+                &rendered,
+                &result.annotations,
+                &materialized,
+                &result.interjections,
+            )
+        };
+        RenderOutcome {
+            stdout,
             stderr: None,
             exit_code: 0,
-        },
-        image_paths_per_q,
-        materialized,
-    )
+        }
+    };
+
+    let outcome = format_answer(result);
+    let without_queue = prepare_without_queue.then(|| {
+        let queued = std::mem::take(&mut result.interjections);
+        let plain = format_answer(result);
+        result.interjections = queued;
+        plain
+    });
+    RenderedReply {
+        outcome,
+        without_queue,
+        image_paths: image_paths_per_q,
+        materialized_attachments: materialized,
+    }
 }
 
 /// 解析“实际”主题：system 时探测系统深/浅色。

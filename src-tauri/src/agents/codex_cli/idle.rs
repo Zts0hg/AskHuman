@@ -74,6 +74,11 @@ async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOu
         .await
         .map_err(|_| SubmitOutcome::Unavailable)?;
     let thread = &response["result"]["thread"];
+    // A failed first read is not a lifecycle observation. The current send
+    // must stop, but there is no evidence to invalidate an earlier work report.
+    if response.get("error").is_some() || nonblank(&thread["id"]).is_none() {
+        return Err(SubmitOutcome::Unavailable);
+    }
     // Shared TUI sessions can use the vscode source. A child can inherit the
     // same originator, but its source is a nested subAgent object.
     if thread["id"] != sid
@@ -94,7 +99,8 @@ async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOu
         }
         Some("active") => Err(SubmitOutcome::Working),
         Some("notLoaded") => Err(SubmitOutcome::Unloaded),
-        _ => Err(SubmitOutcome::Rejected),
+        Some("idle") => Err(SubmitOutcome::Rejected),
+        _ => Err(SubmitOutcome::Unavailable),
     }
 }
 
@@ -149,7 +155,7 @@ impl Profiles {
 /// Preserve explicit evidence from the service for the lifetime of its work report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ThreadState {
-    /// The owner is known, but a read is pending or could not establish readiness.
+    /// The owner reported idle, but input readiness is not yet established.
     Unverified,
     Ambiguous,
     Idle,
@@ -232,6 +238,9 @@ async fn preflight(
     mut observe: impl FnMut(ThreadState, Option<&str>) -> Result<(), SubmitOutcome>,
 ) -> Result<String, SubmitOutcome> {
     if let Err(reason) = require_idle(server, sid).await {
+        if reason == SubmitOutcome::Unavailable {
+            return Err(reason);
+        }
         observe(
             match reason {
                 SubmitOutcome::Working => ThreadState::Working,

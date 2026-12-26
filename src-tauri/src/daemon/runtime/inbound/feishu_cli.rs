@@ -53,7 +53,10 @@ fn eligible(record: &Value) -> bool {
 }
 
 fn waiting(state: &ServerState, sid: &str) -> bool {
-    state.registry.waiting_for_session(sid) || state.agent_controls.pending(AgentKind::Codex, sid)
+    state
+        .registry
+        .waiting_for_agent(sid, Some(AgentKind::Codex))
+        || state.agent_controls.pending(AgentKind::Codex, sid)
 }
 
 fn target(state: &ServerState, seq: u64) -> Option<Value> {
@@ -373,8 +376,13 @@ async fn dispatch_in(
         Ok(homes) => homes,
         Err(reason) => return Handled::Idle(reason),
     };
-    let begin = || state.agents.begin_codex_check(sid);
+    // An owner was found even if its first metadata read fails. Do not
+    // interpret that failure as a missing service and fall back to queueing.
     let mut observed_owner = false;
+    let begin = || {
+        observed_owner = true;
+        state.agents.begin_codex_check(sid)
+    };
     let validate = |check: Option<u64>| {
         let current_homes = profiles(sid);
         let current = target(state, seq).ok_or(SubmitOutcome::Rejected)?;
@@ -391,7 +399,6 @@ async fn dispatch_in(
         check_transition(observed, current["state"] == "working")
     };
     let observe = |check: Option<u64>, status, turn_id: Option<&str>| {
-        observed_owner = true;
         // The read supersedes work reported before it, including during discovery.
         // New work during the read invalidates its check and keeps the working path.
         if let Some(id) = check {

@@ -986,8 +986,9 @@ struct PickerEntry {
     kind: PickerKind,
     /// 卡片当前标题快照（变身时随卡更新）：关停定格「已失效」终态卡时复用（第 15 轮定案）。
     title: String,
-    /// Stable id of each option (index = button `select:<idx>`): the session id for agent cards, the
-    /// project key for project cards, the todo entry id for `TodoRmEntry` cards.
+    /// Each button indexes a session ID, project key or todo entry ID. On macOS,
+    /// Feishu status buttons use daemon-local sequence numbers to distinguish
+    /// different agents sharing the same session ID.
     options: Vec<String>,
     /// `Msg` and `Todo` store the content to send. `MsgCompose` stores the target and expiry as JSON.
     /// `TodoRmEntry` stores the project key and `TodoManage` wraps that key in JSON.
@@ -7117,6 +7118,7 @@ mod tests {
         });
         request.recovery = recovery;
         request.whats_next = task.whats_next;
+        request.output_format = task.output_format;
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let coordinator = Coordinator::new_ipc(
             request,
@@ -7939,6 +7941,77 @@ mod tests {
             let answer = rx.recv().await.unwrap();
             assert!(answer.stdout.contains("/tmp/example.txt"));
             assert!(answer.stdout.contains("ordinary"));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn the_final_answer_transaction_rechecks_its_receivers_after_rendering() {
+        use crate::daemon::recovery::{Call, Outcome};
+        use crate::models::{OutputFormat, QuestionAnswer};
+
+        for (handoff, format, follower) in [
+            (true, OutputFormat::Text, false),
+            (false, OutputFormat::Text, false),
+            (false, OutputFormat::Json, false),
+            (false, OutputFormat::Json, true),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut task = interject_task(handoff);
+            task.agent_kind = Some("codex".into());
+            task.output_format = format;
+            let call = Call::new();
+            let context = interject_recovery_with_call(dir.path(), &task, &call);
+            if follower {
+                context
+                    .store
+                    .attach(&context.id, &Call::new(), "test")
+                    .unwrap();
+            }
+            let state = super::test_state(dir.path());
+            state
+                .interject
+                .append_feishu("session", "numbered instruction", "owner");
+            let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
+            let mut result = interject_answer();
+            result.answers.push(QuestionAnswer {
+                user_input: Some("original reply".into()),
+                ..Default::default()
+            });
+            assert!(coordinator.try_submit(result));
+            let answer = rx.recv().await.unwrap();
+            assert!(answer.stdout.contains("numbered instruction"));
+            context.store.cancel_absent_call(&call.id).unwrap();
+            assert_eq!(
+                context.store.active_calls(&context.id).unwrap(),
+                u64::from(follower)
+            );
+            let Outcome::Ask(sent) = context.finish(&Outcome::Ask(answer)).unwrap() else {
+                panic!("a decision remains an answer when the caller exits");
+            };
+            assert!(sent.stdout.contains("original reply"));
+            assert_eq!(sent.stdout.contains("numbered instruction"), follower);
+            let saved = context.store.request(&context.id).unwrap().unwrap();
+            assert!(
+                matches!(saved.outcome, Some(Outcome::Ask(answer)) if answer.stdout == sent.stdout)
+            );
+            assert_eq!(
+                super::completed_interjections(&context.store, &context.id)
+                    .unwrap()
+                    .len(),
+                usize::from(follower)
+            );
+            assert_eq!(
+                state.interject.pending_count("session"),
+                usize::from(!follower)
+            );
+            if !follower {
+                assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+                let restored = crate::agents::interject::InterjectStore::load_from(
+                    &dir.path().join("interject.json"),
+                );
+                assert_eq!(restored.queued_text("session"), "numbered instruction");
+            }
         }
     }
 

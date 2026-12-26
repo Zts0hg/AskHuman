@@ -1289,15 +1289,26 @@ impl RequestRegistry {
     /// Continuation cannot bypass an unanswered question or permission gate. Resolved cards
     /// may still be registered while their terminal presentation is being cleaned up.
     pub fn waiting_for_session(&self, session: &str) -> bool {
+        self.waiting_for_agent(session, None)
+    }
+
+    /// A different family can reuse a session ID. An unidentified question
+    /// still blocks continuation until it is answered or its owner is known.
+    pub(crate) fn waiting_for_agent(&self, session: &str, kind: Option<AgentKind>) -> bool {
         let inner = self.inner.lock().unwrap();
         inner.by_id.values().any(|entry| {
             !entry.is_note
                 && entry.agent_session_id.as_deref() == Some(session)
                 && !entry.coordinator.is_finalizing()
-        }) || inner
-            .confirm_by_id
-            .values()
-            .any(|entry| entry.agent_session_id == session && !entry.coordinator.is_terminal())
+                && kind
+                    .is_none_or(|wanted| entry.agent_family().is_none_or(|owner| owner == wanted))
+        }) || inner.confirm_by_id.values().any(|entry| {
+            entry.agent_session_id == session
+                && !entry.coordinator.is_terminal()
+                && kind.is_none_or(|wanted| {
+                    AgentKind::parse(&entry.agent_kind).is_none_or(|owner| owner == wanted)
+                })
+        })
     }
 
     /// 在途请求的 `(agent session_id, request_id, 预览)` 映射（同 session 多请求取最早登记的）。
@@ -2015,6 +2026,39 @@ mod tests {
         let infos = registry.pending_infos();
         let info = infos.iter().find(|i| i.id == card.request_id).unwrap();
         assert!(!info.agent_ask);
+    }
+
+    #[test]
+    fn continuation_waits_only_for_its_own_and_unidentified_gates() {
+        let registry = RequestRegistry::new();
+        let sid = "session-1";
+        let waiting = || registry.waiting_for_agent(sid, Some(AgentKind::Codex));
+        let (_other, _rx) = registry.create(ask_task(Some(sid), "ready?"), None);
+        let (_approval, _confirmation) = registry.create_confirm(confirm_task(), None).unwrap();
+        assert!(registry.waiting_for_session(sid));
+        assert!(!waiting());
+
+        let mut task = ask_task(Some(sid), "continue?");
+        task.agent_kind = None;
+        let (unknown, _reply) = registry.create(task, None);
+        assert!(waiting());
+        *unknown.resolved_agent.lock().unwrap() = Some(ResolvedAgent {
+            kind: Some("claude".into()),
+            ..ResolvedAgent::default()
+        });
+        assert!(!waiting());
+
+        let mut approval = confirm_task();
+        approval.agent_kind = "codex".into();
+        let (codex, _answer) = registry.create_confirm(approval, None).unwrap();
+        assert!(waiting());
+        registry.remove_confirm(&codex.request_id);
+        assert!(!waiting());
+
+        let mut task = ask_task(Some(sid), "confirm?");
+        task.agent_kind = Some("codex".into());
+        let (_ask, _message) = registry.create(task, None);
+        assert!(waiting());
     }
 
     #[test]

@@ -257,13 +257,19 @@ pub(super) fn finish_with_directive(
         away::DirectiveKind::Away => "away",
         away::DirectiveKind::Mute => "mute",
     };
-    RenderOutcome {
-        stdout: output::append_status(
-            &outcome.stdout,
+    let append = |stdout: &str| {
+        output::append_status(
+            stdout,
             &text,
             request.output_format == crate::models::OutputFormat::Json,
             Some(kind),
-        ),
+        )
+    };
+    if let Some(context) = &request.recovery {
+        context.update_answer_without_queue(|stdout| *stdout = append(stdout));
+    }
+    RenderOutcome {
+        stdout: append(&outcome.stdout),
         ..outcome
     }
 }

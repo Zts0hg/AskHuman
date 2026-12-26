@@ -467,21 +467,27 @@ impl RequestContext {
         *self.rendered_interjections.lock().unwrap() = Some(batch);
     }
 
-    pub(crate) fn finish(&self, outcome: &Outcome) -> Result<()> {
+    pub(crate) fn update_answer_without_queue(&self, update: impl FnOnce(&mut String)) {
+        if let Some(batch) = self.rendered_interjections.lock().unwrap().as_mut() {
+            update(&mut batch.without_queue.stdout);
+        }
+    }
+
+    pub(crate) fn finish(&self, outcome: &Outcome) -> Result<Outcome> {
         let mut pending = self.rendered_interjections.lock().unwrap();
-        let ids = pending
-            .as_ref()
-            .map(|batch| batch.ids.as_slice())
-            .unwrap_or_default();
-        self.store
-            .finish_with_interjections(&self.id, outcome, ids)?;
+        let alternative =
+            self.store
+                .finish_with_interjections(&self.id, outcome, pending.as_ref())?;
         // A failed commit keeps the reservation and the checkpoint intact.
         let batch = pending.take();
         drop(pending);
         if let Some(batch) = batch {
-            batch.finish(matches!(outcome, Outcome::Ask(answer) if answer.exit_code == 0));
+            batch.finish(
+                alternative.is_none()
+                    && matches!(outcome, Outcome::Ask(answer) if answer.exit_code == 0),
+            );
         }
-        Ok(())
+        Ok(alternative.unwrap_or_else(|| outcome.clone()))
     }
 
     pub fn mark_finished(&self) {
@@ -909,16 +915,18 @@ impl Store {
 
     /// Final results are immutable, including during a retried finalizer.
     pub fn finish(&self, request_id: &str, outcome: &Outcome) -> Result<()> {
-        self.finish_with_interjections(request_id, outcome, &[])
+        self.finish_with_interjections(request_id, outcome, None)
+            .map(drop)
     }
 
+    /// Return a replacement only when the accepted answer outlived its last caller.
     fn finish_with_interjections(
         &self,
         request_id: &str,
         outcome: &Outcome,
-        rendered: &[String],
-    ) -> Result<()> {
-        let encoded = serde_json::to_string(outcome)?;
+        batch: Option<&crate::app::coordinator::RenderedInterjections>,
+    ) -> Result<Option<Outcome>> {
+        let mut encoded = serde_json::to_string(outcome)?;
         let mut connection = self.connection.lock().unwrap();
         let transaction = connection.transaction()?;
         let (existing, decided): (Option<String>, bool) = transaction
@@ -932,12 +940,34 @@ impl Store {
         if matches!(outcome, Outcome::Cancelled) && decided {
             bail!("an accepted answer cannot be cancelled");
         }
-        if existing.as_ref().is_some_and(|value| value != &encoded) {
-            bail!("recovery request already has a different terminal result");
+        if existing.as_ref() == Some(&encoded) {
+            return Ok(None);
         }
-        if existing.is_some() {
-            // Identical terminal outcome is already persisted; skip redundant write commit.
-            return Ok(());
+        let mut alternative = None;
+        let mut rendered = &[][..];
+        if let Some(batch) =
+            batch.filter(|_| matches!(outcome, Outcome::Ask(answer) if answer.exit_code == 0))
+        {
+            // Cancellation can race rendering and history writes. Decide whether
+            // to include the reserved batch in the same transaction as the result.
+            let waiting: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM calls WHERE request_id=?1 AND cancelled=0 AND delivered=0)",
+                [request_id],
+                |row| row.get(0),
+            )?;
+            if waiting {
+                rendered = batch.ids.as_slice();
+            } else {
+                let answer = Outcome::Ask(batch.without_queue.clone());
+                encoded = serde_json::to_string(&answer)?;
+                alternative = Some(answer);
+            }
+        }
+        if let Some(value) = existing {
+            if value != encoded {
+                bail!("recovery request already has a different terminal result");
+            }
+            return Ok(alternative);
         }
         transaction.execute(
             "UPDATE requests SET outcome=?2 WHERE id=?1 AND outcome IS NULL",
@@ -945,8 +975,7 @@ impl Store {
         )?;
         // Only an actual successful rendering can settle a stale queue. The
         // evidence and terminal result must survive or roll back together.
-        if !rendered.is_empty() && matches!(outcome, Outcome::Ask(answer) if answer.exit_code == 0)
-        {
+        if !rendered.is_empty() {
             transaction.execute(
                 "INSERT INTO checkpoints(request_id,channel,payload) VALUES(?1,?2,?3)",
                 params![
@@ -958,7 +987,7 @@ impl Store {
         }
         transaction.execute("INSERT INTO completed(request_id,at_ms) VALUES(?1,?2) ON CONFLICT(request_id) DO NOTHING", params![request_id, chrono::Utc::now().timestamp_millis()])?;
         transaction.commit()?;
-        Ok(())
+        Ok(alternative)
     }
 
     pub fn requests(&self) -> Result<Vec<Saved>> {
