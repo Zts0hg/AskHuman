@@ -441,7 +441,7 @@ pub(super) async fn resolve_msg_target(
     require_sendable: bool,
     config: &AppConfig,
     lang: Lang,
-) -> Option<String> {
+) -> Option<(AgentKind, String)> {
     let prefix = crate::autochannel::cmd_prefix(channel_id);
     let Some(id) = sel else {
         let text = crate::i18n::tr(lang, "autoChannel.msgUsage").replace("{p}", prefix);
@@ -479,9 +479,10 @@ pub(super) async fn resolve_msg_target(
             return None;
         }
     }
-    rec.get("sessionId")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    Some((
+        AgentKind::parse(rec["kind"].as_str()?)?,
+        rec["sessionId"].as_str()?.to_owned(),
+    ))
 }
 
 /// `/msg <编号> [内容]`（spec agent-interject D2/D9）：有内容 → **追加**排队；工作中目标无内容 →
@@ -534,26 +535,36 @@ pub(super) async fn handle_msg_cmd(
                     feishu_cli::Handled::Other => {}
                 }
             }
-            let Some(sid) = resolve_msg_target(state, channel_id, sel, true, config, lang).await
+            let Some((kind, sid)) =
+                resolve_msg_target(state, channel_id, sel, true, config, lang).await
             else {
                 return;
             };
             let (text, queued) =
-                deliver_explicit_msg(state, channel_id, &sid, &content, lang, config)
+                deliver_explicit_msg(state, channel_id, (kind, &sid), &content, lang, config)
                     .unwrap_or_else(|message| (message, None));
             send_explicit_reply(queued, reply_channel_text(channel_id, config, &text)).await;
         }
         // Open a composer for a messageable session, or show its pending queue.
         (Some(_), None) => {
-            let Some(sid) = resolve_msg_target(state, channel_id, sel, false, config, lang).await
+            let Some((kind, sid)) =
+                resolve_msg_target(state, channel_id, sel, false, config, lang).await
             else {
                 return;
             };
             let snapshot = state.agents.snapshot();
-            if can_message_session(state, &snapshot, &sid) {
+            // The composer callback carries only the session ID. Keep an
+            // ambiguous query on the selected agent's own queue view.
+            let unique = snapshot
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|row| row["sessionId"] == sid)
+                .all(|row| row["kind"] == kind.as_str());
+            if unique && can_message_session(state, &snapshot, &sid) {
                 open_msg_compose_or_reply(state, channel_id, config, &sid, lang).await;
             } else {
-                let text = msg_echo_text(state, &sid, lang);
+                let text = msg_echo_text(state, &sid, kind.into(), lang);
                 let _ = reply_channel_text(channel_id, config, &text).await;
             }
         }
@@ -643,7 +654,7 @@ pub(super) fn deliver_msg(
     content: &str,
     lang: Lang,
 ) -> Result<String, String> {
-    deliver_msg_with_receipt(state, channel_id, session_id, content, lang, None)
+    deliver_msg_with_receipt(state, channel_id, (None, session_id), content, lang, None)
         .map(|(text, _)| text)
 }
 
@@ -754,7 +765,7 @@ fn feishu_queue_owner(config: &AppConfig) -> String {
 fn deliver_explicit_msg(
     state: &Arc<ServerState>,
     channel_id: &str,
-    session_id: &str,
+    (kind, session_id): (AgentKind, &str),
     content: &str,
     lang: Lang,
     config: &AppConfig,
@@ -764,19 +775,28 @@ fn deliver_explicit_msg(
         .begin_feishu_request(channel_id)
         .map_err(|_| super::agent_control::message_refusal("nativeUnavailable", lang))?;
     let receipt = receipt.map(|request| (request, feishu_queue_owner(config)));
-    deliver_msg_with_receipt(state, channel_id, session_id, content, lang, receipt)
+    deliver_msg_with_receipt(
+        state,
+        channel_id,
+        (Some(kind), session_id),
+        content,
+        lang,
+        receipt,
+    )
 }
 
 fn deliver_msg_with_receipt(
     state: &Arc<ServerState>,
     channel_id: &str,
-    session_id: &str,
+    (kind, session_id): (Option<AgentKind>, &str),
     content: &str,
     lang: Lang,
     receipt_request: Option<(FeishuRequest, String)>,
 ) -> Result<(String, Option<QueuedReceipt>), String> {
     let snapshot = state.agents.snapshot();
-    let Some(record) = find_agent_by_session(&snapshot, session_id) else {
+    let Some(record) = snapshot.as_array().into_iter().flatten().find(|row| {
+        row["sessionId"] == session_id && kind.is_none_or(|kind| row["kind"] == kind.as_str())
+    }) else {
         return Err(super::agent_control::message_refusal("notFound", lang));
     };
     let can = super::agent_control::can_send(state, record);
@@ -823,9 +843,13 @@ fn deliver_msg_with_receipt(
                     super::agent_control::message_unknown(lang)
                 }
                 (_, reason) if parked && super::agent_control::falls_back_to_queue(reason) => {
-                    let n = state
-                        .interject
-                        .append(&sid, &text, Vec::new(), Some(&channel));
+                    let n = state.interject.append_for(
+                        &sid,
+                        kind.into(),
+                        &text,
+                        Vec::new(),
+                        Some(&channel),
+                    );
                     state.interject.persist();
                     broadcast_agents_state(&state);
                     if n == 0 {
@@ -847,9 +871,10 @@ fn deliver_msg_with_receipt(
             None,
         ));
     }
-    if crate::codex_desktop::shared()
-        .session(session_id)
-        .is_some_and(|s| s.connected)
+    if record["kind"] == "codex"
+        && crate::codex_desktop::shared()
+            .session(session_id)
+            .is_some_and(|s| s.connected)
     {
         let state = state.clone();
         let channel = channel_id.to_string();
@@ -883,9 +908,13 @@ fn deliver_msg_with_receipt(
         ));
     }
     let append = || {
-        let count = state
-            .interject
-            .append(session_id, content, Vec::new(), Some(channel_id));
+        let count = state.interject.append_for(
+            session_id,
+            QueueScope::for_name(record["kind"].as_str()),
+            content,
+            Vec::new(),
+            Some(channel_id),
+        );
         state.interject.persist();
         count
     };
@@ -995,10 +1024,14 @@ fn read_receipts(
                 }
                 // A phone is told through its gateway; it words the receipt itself.
                 if let Some(phone_id) = super::ios_agents::receipt_phone(&ch) {
-                    let key = find_agent_by_session(&snapshot, &session_id)
-                        .and_then(|rec| rec.get("kind").and_then(|v| v.as_str()))
-                        .and_then(AgentKind::parse)
-                        .map(|kind| super::ios_agents::agent_key(kind, &session_id));
+                    let kind = if feishu_owners.is_empty() {
+                        find_agent_by_session(&snapshot, &session_id)
+                            .and_then(|rec| rec.get("kind").and_then(|v| v.as_str()))
+                            .and_then(AgentKind::parse)
+                    } else {
+                        Some(AgentKind::Codex)
+                    };
+                    let key = kind.map(|kind| super::ios_agents::agent_key(kind, &session_id));
                     if let (Some(key), Some(gateway)) = (key, ios_gateway(&state)) {
                         gateway.interject_consumed(phone_id, &key);
                     }
@@ -1119,7 +1152,7 @@ async fn a_held_hook_cannot_consume_later_feishu_messages() {
         deliver_explicit_msg(
             &state,
             "feishu",
-            sid,
+            (AgentKind::Codex, sid),
             body,
             Lang::En,
             &state.config_snapshot(),
@@ -1170,6 +1203,7 @@ async fn restored_codex_read_reserves_the_current_number_before_tool_registratio
     // Another agent already has number 1 and even shares the opaque session ID.
     let agents = &state.agents;
     agents.upsert_working(AgentKind::Claude, sid, None, None);
+    assert!(matches!(state.interject.poll(sid), PollOutcome::None));
     let mut report = Observation {
         turn_id: Some("first".into()),
         tool_started: true,
@@ -1272,7 +1306,7 @@ async fn feishu_read_waits_for_every_queued_reply_without_holding_other_channels
         deliver_explicit_msg(
             &state,
             "feishu",
-            sid,
+            (AgentKind::Codex, sid),
             "hello",
             Lang::En,
             &state.config_snapshot(),
@@ -1284,7 +1318,7 @@ async fn feishu_read_waits_for_every_queued_reply_without_holding_other_channels
     state
         .interject
         .append(sid, "world", Vec::new(), Some("slack"));
-    let (outcome, pending) = take_with_receipts(&state, sid, || state.interject.poll(sid));
+    let (outcome, pending) = take_with_receipts(&state, sid, || state.interject.poll_codex(sid));
     let PollOutcome::Message {
         receipt_channels,
         delivery,
@@ -1338,7 +1372,7 @@ async fn feishu_queue_replies_survive_a_cancelled_predecessor_and_a_failed_send(
         deliver_explicit_msg(
             &state,
             "feishu",
-            sid,
+            (AgentKind::Codex, sid),
             "hello",
             Lang::En,
             &state.config_snapshot(),
@@ -1366,12 +1400,16 @@ async fn feishu_queue_replies_survive_a_cancelled_predecessor_and_a_failed_send(
 }
 
 /// `/msg <编号>`（无内容）回显该 agent 待送达全文（无则「暂无待送达」）。
-pub(super) fn msg_echo_text(state: &Arc<ServerState>, session_id: &str, lang: Lang) -> String {
-    let full = state.interject.queued_text(session_id);
+fn msg_echo_text(
+    state: &Arc<ServerState>,
+    session_id: &str,
+    scope: QueueScope,
+    lang: Lang,
+) -> String {
+    let (n, full) = state.interject.view(session_id, scope, false);
     if full.is_empty() {
         crate::i18n::tr(lang, "autoChannel.msgNone").to_string()
     } else {
-        let n = state.interject.pending_count(session_id);
         format!(
             "{}\n{}",
             crate::i18n::tr(lang, "autoChannel.msgEchoHeader").replace("{n}", &n.to_string()),
@@ -1489,10 +1527,11 @@ pub(super) async fn handle_msg_clear_cmd(
 ) {
     // `/msg-clear` 撤回插话＝在该渠道操作 → 设为活跃槽（用户决策）。
     activate_channel_on_action(state, channel_id, config, lang).await;
-    let Some(sid) = resolve_msg_target(state, channel_id, sel, false, config, lang).await else {
+    let Some((kind, sid)) = resolve_msg_target(state, channel_id, sel, false, config, lang).await
+    else {
         return;
     };
-    let text = if state.interject.clear(&sid) {
+    let text = if state.interject.clear_for(&sid, kind.into()) {
         state.interject.persist();
         broadcast_agents_state(state);
         crate::i18n::tr(lang, "autoChannel.msgCleared")

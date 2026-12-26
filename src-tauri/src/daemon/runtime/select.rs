@@ -80,6 +80,22 @@ fn msg_compose_payload(session_id: &str, recovered: bool) -> Option<String> {
     })
 }
 
+fn msg_compose_view(
+    state: &ServerState,
+    record: &serde_json::Value,
+    error: Option<String>,
+    lang: Lang,
+) -> crate::msg_card::MsgComposeView {
+    let sid = record["sessionId"].as_str().unwrap_or_default();
+    let scope = if record["kind"] == "codex" {
+        QueueScope::for_session_id(state, sid)
+    } else {
+        QueueScope::Ordinary
+    };
+    let (count, text) = state.interject.view(sid, scope, false);
+    crate::msg_card::build_view(record, count, &text, error, lang)
+}
+
 /// 发送一张 `/msg` 一次性输入卡并登记最小恢复记录。
 pub(super) async fn send_msg_compose_card(
     state: &Arc<ServerState>,
@@ -95,13 +111,7 @@ pub(super) async fn send_msg_compose_card(
     if !can_message_session(state, &snapshot, session_id) {
         return false;
     }
-    let view = crate::msg_card::build_view(
-        rec,
-        state.interject.pending_count(session_id),
-        &state.interject.queued_text(session_id),
-        None,
-        lang,
-    );
+    let view = msg_compose_view(state, rec, None, lang);
     let message_id = match channel_id {
         "feishu" => {
             let Ok(client) = crate::feishu::client::FeishuClient::new(&config.channels.feishu)
@@ -1331,13 +1341,7 @@ async fn handle_fs_msg_compose_submit(
     let content = match crate::msg_card::validate_input(submit.user_input.as_deref(), lang) {
         Ok(content) => content,
         Err(error) => {
-            let view = crate::msg_card::build_view(
-                rec,
-                state.interject.pending_count(&payload.session_id),
-                &state.interject.queued_text(&payload.session_id),
-                Some(error),
-                lang,
-            );
+            let view = msg_compose_view(state, rec, Some(error), lang);
             let card =
                 crate::feishu::card::build_msg_compose_card(&view, submit.user_input.as_deref());
             let _ = ack.send(Some(crate::feishu::card::callback_update_card(card)));
@@ -1443,13 +1447,7 @@ async fn fs_select_pick_msg_compose(
         remove_picker(state, channel_id, mid);
         return;
     }
-    let view = crate::msg_card::build_view(
-        rec,
-        state.interject.pending_count(session_id),
-        &state.interject.queued_text(session_id),
-        None,
-        lang,
-    );
+    let view = msg_compose_view(state, rec, None, lang);
     let card = crate::feishu::card::build_msg_compose_card(&view, None);
     let _ = ack.send(Some(crate::feishu::card::callback_update_card(card)));
     morph_picker_to_msg_compose(state, channel_id, mid, session_id, view.title);
@@ -1955,13 +1953,7 @@ async fn handle_msg_compose_dd_submit(state: &Arc<ServerState>, data: &serde_jso
     let content = match crate::msg_card::validate_input(submit.user_input.as_deref(), lang) {
         Ok(content) => content,
         Err(error) => {
-            let view = crate::msg_card::build_view(
-                rec,
-                state.interject.pending_count(&payload.session_id),
-                &state.interject.queued_text(&payload.session_id),
-                Some(error),
-                lang,
-            );
+            let view = msg_compose_view(state, rec, Some(error), lang);
             let map = crate::dingtalk::card::build_card_param_map(
                 &view.title,
                 &crate::msg_card::escape_markdown(&view.plain_body()),
@@ -2444,13 +2436,7 @@ async fn handle_msg_compose_slack_submit(
     let content = match crate::msg_card::validate_input(submit.user_input.as_deref(), lang) {
         Ok(content) => content,
         Err(error) => {
-            let view = crate::msg_card::build_view(
-                rec,
-                state.interject.pending_count(&payload.session_id),
-                &state.interject.queued_text(&payload.session_id),
-                Some(error),
-                lang,
-            );
+            let view = msg_compose_view(state, rec, Some(error), lang);
             let nonce = uuid::Uuid::new_v4().to_string();
             let blocks = crate::slack::blockkit::build_msg_compose_card(
                 &view,
@@ -2671,13 +2657,7 @@ async fn slack_select_pick_msg_compose(
         remove_picker(state, "slack", mid);
         return;
     }
-    let view = crate::msg_card::build_view(
-        rec,
-        state.interject.pending_count(session_id),
-        &state.interject.queued_text(session_id),
-        None,
-        lang,
-    );
+    let view = msg_compose_view(state, rec, None, lang);
     let Ok(client) = crate::slack::client::SlackClient::new(&config.channels.slack) else {
         return;
     };

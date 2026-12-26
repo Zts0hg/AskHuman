@@ -585,7 +585,11 @@ impl Runtime {
         const PRUNE_INTERVAL_MS: i64 = 60_000;
         let now = now_ms() as i64;
         let last = self.last_prune_ms.load(Ordering::Relaxed);
-        if last == 0 || now.saturating_sub(last) >= PRUNE_INTERVAL_MS {
+        // An unreadable queue can still reference completed requests. Retain
+        // their outcomes until a restart can reconcile the original snapshot.
+        if state.interject.recovery_available()
+            && (last == 0 || now.saturating_sub(last) >= PRUNE_INTERVAL_MS)
+        {
             self.store
                 .prune_except(now, &state.interject.checkpointed_requests())?;
             self.last_prune_ms.store(now, Ordering::Relaxed);

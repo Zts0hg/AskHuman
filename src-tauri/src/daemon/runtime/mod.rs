@@ -7,6 +7,7 @@ use super::lifecycle::{self, DaemonMeta, LockGuard};
 use super::popup_focus::{PopupEffect, PopupFocusArbiter, ReadyMetadata};
 use super::request::{self, InteractionEntry, RequestEntry, RequestRegistry};
 use super::restart_guard;
+use crate::agents::interject::QueueScope;
 use crate::agents::registry::AgentRegistry;
 use crate::agents::title_sync::{CodexTitleResult, NativeTitleResult};
 use crate::agents::{AgentKind, LifecycleEvent};
@@ -2053,25 +2054,60 @@ enum Control {
 
 // A saved decision is intent. Only IDs recorded with the terminal answer
 // can settle a stale queue after a failed write or an interrupted recovery.
-fn completed_interjections(store: &super::recovery::Store, id: &str) -> Vec<String> {
-    let Ok(Some(saved)) = store.request(id) else {
-        return Vec::new();
+fn completed_interjections(
+    store: &super::recovery::Store,
+    id: &str,
+) -> anyhow::Result<Vec<String>> {
+    let Some(saved) = store.request(id)? else {
+        return Ok(Vec::new());
     };
     if !matches!(saved.outcome, Some(super::recovery::Outcome::Ask(result)) if result.exit_code == 0)
     {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    store
-        .load_checkpoint(id, super::recovery::RENDERED_INTERJECTIONS)
-        .ok()
-        .flatten()
-        .and_then(|ids| serde_json::from_value(ids).ok())
-        .unwrap_or_default()
+    match store.load_checkpoint(id, super::recovery::RENDERED_INTERJECTIONS)? {
+        Some(ids) => Ok(serde_json::from_value(ids)?),
+        None => Ok(Vec::new()),
+    }
+}
+
+impl From<AgentKind> for QueueScope {
+    fn from(kind: AgentKind) -> Self {
+        if kind == AgentKind::Codex {
+            Self::Codex
+        } else {
+            Self::Ordinary
+        }
+    }
+}
+
+impl QueueScope {
+    fn for_name(kind: Option<&str>) -> Self {
+        kind.and_then(AgentKind::parse)
+            .map(Self::from)
+            .unwrap_or_default()
+    }
+
+    // Desktop commands and composer callbacks include only a session ID. Expose numbered
+    // input only if the registry identifies Codex unambiguously.
+    fn for_session_id(state: &ServerState, sid: &str) -> Self {
+        let mut scope = Self::Ordinary;
+        for (kind, id) in state.agents.listed_sessions() {
+            if id == sid {
+                if kind != AgentKind::Codex {
+                    return Self::Ordinary;
+                }
+                scope = Self::Codex;
+            }
+        }
+        scope
+    }
 }
 
 /// The interjection queue of one Agent session, as the answer to one of its requests sees it.
 struct SessionInterjections {
     state: std::sync::Weak<ServerState>,
+    scope: QueueScope,
     session_id: String,
 }
 
@@ -2100,6 +2136,7 @@ impl SessionInterjections {
         Some(Arc::new(Self {
             state: Arc::downgrade(state),
             session_id: session_id.clone(),
+            scope: QueueScope::for_name(task.agent_kind.as_deref()),
         }))
     }
 }
@@ -2115,7 +2152,7 @@ impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections
             .map(|state| {
                 state
                     .interject
-                    .reserve_answer(&self.session_id, owner, saved_ids)
+                    .reserve_answer(&self.session_id, self.scope, owner, saved_ids)
             })
             .unwrap_or_default()
     }
@@ -2139,7 +2176,9 @@ impl crate::app::coordinator::PendingInterjectionSource for SessionInterjections
     fn remove_delivered(&self, ids: &[String]) {
         if let Some(state) = self.state.upgrade() {
             let (receipts, pending) = take_with_receipts(&state, &self.session_id, || {
-                state.interject.remove_delivered(&self.session_id, ids)
+                state
+                    .interject
+                    .remove_delivered(&self.session_id, self.scope, ids)
             });
             if let Some(receipts) = receipts {
                 interjections_consumed(&state, &self.session_id, receipts, pending);
@@ -2957,7 +2996,7 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                         }
                         if matches!(ev, LifecycleEvent::SessionEnd) {
                             state.agents.clear_pid_cache(&session_id);
-                            if state.interject.remove_session(&session_id) {
+                            if state.interject.remove_session(&session_id, kind.into()) {
                                 state.interject.persist();
                             }
                             session_ended(state, &session_id);
@@ -3163,7 +3202,13 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
                 text,
                 attachments,
             } => {
-                interject_submit(state, &session_id, &text, attachments);
+                interject_submit(
+                    state,
+                    &session_id,
+                    QueueScope::for_session_id(state, &session_id),
+                    &text,
+                    attachments,
+                );
             }
             // 插话追加（不覆盖既有待送达；快捷固定插话用）。
             ClientMsg::InterjectAppend {
@@ -3180,18 +3225,23 @@ async fn control_loop(reader: &mut Reader, w: &mut Writer, state: &Arc<ServerSta
             }
             // 撤回待送达。
             ClientMsg::InterjectClear { session_id } => {
-                if state.interject.clear(&session_id) {
+                if state
+                    .interject
+                    .clear_for(&session_id, QueueScope::for_session_id(state, &session_id))
+                {
                     state.interject.persist();
                     broadcast_agents_state(state);
                 }
             }
             // 查询待送达全文（composer 预填 / IM 回显）。
             ClientMsg::InterjectQuery { session_id } => {
+                let scope = QueueScope::for_session_id(state, &session_id);
+                let (entries, text) = state.interject.view(&session_id, scope, false);
                 let _ = ipc::write_msg(
                     w,
                     &ServerMsg::InterjectState {
-                        text: state.interject.queued_text(&session_id),
-                        entries: state.interject.pending_count(&session_id),
+                        text,
+                        entries,
                         attachments: state.interject.queued_attachments(&session_id),
                     },
                 )
@@ -7558,6 +7608,41 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
+    async fn other_and_unidentified_answers_cannot_take_retained_codex_input() {
+        for kind in [Some("claude"), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = super::test_state(dir.path());
+            state.interject.reserve_feishu_append()("session", "numbered", "owner").unwrap();
+            drop(state);
+            let state = super::test_state(dir.path());
+            state
+                .agents
+                .upsert_working(AgentKind::Claude, "session", None, None);
+            let mut task = interject_task(false);
+            task.agent_kind = kind.map(str::to_owned);
+            let context = interject_recovery(dir.path(), &task);
+            let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
+            assert!(coordinator.try_submit(interject_answer()));
+            let answer = rx.recv().await.unwrap();
+            assert!(!answer.stdout.contains("numbered"));
+            context
+                .finish(&crate::daemon::recovery::Outcome::Ask(answer))
+                .unwrap();
+            assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
+            assert_eq!(state.interject.pending_count("session"), 1);
+            drop((coordinator, state));
+            let restored = super::test_state(dir.path());
+            let input = restored
+                .interject
+                .take_idle_feishu("session", "owner")
+                .unwrap()
+                .unwrap();
+            assert_eq!(input.text, "numbered");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
     async fn an_accepted_answer_and_a_woken_hook_cannot_both_deliver_feishu_text() {
         use crate::agents::interject::{PollOutcome, WaitOutcome};
         for whats_next in [false, true] {
@@ -7585,12 +7670,12 @@ mod tests {
             };
             assert!(queue.take_held_feishu("session", &id, turn).is_none());
             drop(written);
-            assert!(matches!(queue.poll("session"), PollOutcome::None));
+            assert!(matches!(queue.poll_codex("session"), PollOutcome::None));
             assert!(queue.take_idle_feishu("session", "owner").is_err());
             assert!(acknowledgment.unwrap().await.is_err());
             let rendered = answer.recv().await.unwrap();
             assert_eq!(rendered.stdout, "[user_interjection]\nqueued text");
-            assert!(matches!(queue.poll("session"), PollOutcome::None));
+            assert!(matches!(queue.poll_codex("session"), PollOutcome::None));
             assert!(state.interject_receipt_trace.lock().unwrap().is_empty());
             context
                 .finish(&crate::daemon::recovery::Outcome::Ask(rendered))
@@ -7737,9 +7822,12 @@ mod tests {
         state: &super::ServerState,
         context: &crate::daemon::recovery::RequestContext,
     ) {
-        let batch = state
-            .interject
-            .reserve_answer("session", std::sync::Weak::new(), None);
+        let batch = state.interject.reserve_answer(
+            "session",
+            crate::agents::interject::QueueScope::Codex,
+            std::sync::Weak::new(),
+            None,
+        );
         let (ids, interjections): (Vec<_>, Vec<_>) = batch.entries.into_iter().unzip();
         let answer = crate::models::ChannelResult {
             interjections,
@@ -7777,9 +7865,13 @@ mod tests {
         let state = super::test_state(dir.path());
         let (hook, daemon) = tokio::io::duplex(4096);
         let mut writer: super::Writer = Box::new(daemon);
-        assert!(super::answer_interject_poll(&state, &mut writer, "session")
-            .await
-            .is_none());
+        let batch =
+            super::take_with_receipts(&state, "session", || state.interject.poll_codex("session"));
+        assert!(
+            super::answer_interject_batch(&state, &mut writer, "session", batch)
+                .await
+                .is_none()
+        );
         let mut reader = tokio::io::BufReader::new(hook);
         assert!(matches!(
             read_msg(&mut reader).await.unwrap(),
@@ -7794,7 +7886,9 @@ mod tests {
         let answer = rx.recv().await.unwrap();
         assert!(!answer.stdout.contains("same"));
         context.finish(&Outcome::Ask(answer)).unwrap();
-        assert!(super::completed_interjections(&context.store, &context.id).is_empty());
+        assert!(super::completed_interjections(&context.store, &context.id)
+            .unwrap()
+            .is_empty());
         assert_eq!(state.interject_receipt_trace.lock().unwrap().len(), 1);
         assert!(state
             .interject
@@ -7876,7 +7970,7 @@ mod tests {
             );
             // The caller cannot see the rendered answer until the terminal result is saved.
             assert!(matches!(
-                state.interject.poll("session"),
+                state.interject.poll_codex("session"),
                 crate::agents::interject::PollOutcome::None
             ));
             let store = context.store.clone();
@@ -7919,7 +8013,7 @@ mod tests {
             }
             assert_eq!(pending.last().unwrap().1.message, "later");
             assert_eq!(
-                super::completed_interjections(&store, &id).len(),
+                super::completed_interjections(&store, &id).unwrap().len(),
                 usize::from(waiter && !interrupted_again)
             );
         }
@@ -7952,7 +8046,9 @@ mod tests {
         let before_cleanup = std::fs::read(&path).unwrap();
         context.finish(&Outcome::Ask(answer)).unwrap();
         assert_eq!(
-            super::completed_interjections(&context.store, &context.id).len(),
+            super::completed_interjections(&context.store, &context.id)
+                .unwrap()
+                .len(),
             2
         );
         drop((coordinator, state));
@@ -8002,7 +8098,9 @@ mod tests {
         let pins = state.interject.checkpointed_requests();
         assert!(pins.contains(&context.id));
         let request_id = context.id.clone();
-        assert!(super::completed_interjections(&context.store, &context.id).is_empty());
+        assert!(super::completed_interjections(&context.store, &context.id)
+            .unwrap()
+            .is_empty());
         drop(owner);
         let (coordinator, mut rx) = interject_coordinator(&state, &task, Some(context.clone()));
         assert!(coordinator.restore_answer().unwrap());

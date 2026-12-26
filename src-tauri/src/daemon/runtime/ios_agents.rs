@@ -14,6 +14,7 @@ use serde_json::Value;
 use super::inbound::find_agent_by_session;
 use super::watch::frame_detail_json;
 use super::*;
+use crate::agents::interject::QueueScope;
 use crate::agents::session_info::SessionInfo;
 use crate::agents::LifecycleEvent;
 use crate::ios::gateway::{AgentEventKind, FrameData, InterjectResult, StagedFile};
@@ -224,7 +225,10 @@ pub(super) fn agent_views(state: &Arc<ServerState>, projects: &ProjectCache) -> 
         .filter_map(|rec| {
             let pending = state
                 .interject
-                .pending_count(text(rec, "sessionId"))
+                .pending_for(
+                    text(rec, "sessionId"),
+                    QueueScope::for_name(rec["kind"].as_str()),
+                )
                 .try_into()
                 .unwrap_or(u64::MAX);
             let mut view = agent_view(rec, pending, projects)?;
@@ -431,9 +435,13 @@ pub(super) async fn interject(
         })
         .collect();
     let receipt = format!("ios:{phone_id}");
-    let queued = state
-        .interject
-        .append(session_id, text_in, attachments, Some(&receipt));
+    let queued = state.interject.append_for(
+        session_id,
+        kind.into(),
+        text_in,
+        attachments,
+        Some(&receipt),
+    );
     state.interject.persist();
     broadcast_agents_state(state);
     if queued == 0 {
@@ -481,9 +489,9 @@ pub(super) fn edit_queue(
         .collect();
     match mode {
         QueueEdit::Append => subs::interject_append(state, sid, text, attachments),
-        QueueEdit::Replace => subs::interject_submit(state, sid, text, attachments),
+        QueueEdit::Replace => subs::interject_submit(state, sid, kind.into(), text, attachments),
     }
-    let pending = state.interject.pending_count(sid) as u64;
+    let pending = state.interject.pending_for(sid, kind.into()) as u64;
     InterjectResult {
         status: if pending == 0 { "delivered" } else { "queued" },
         pending,
@@ -513,10 +521,10 @@ fn desktop_message(
 
 /// Withdraws what is queued for a session; `true` when there was something.
 pub(super) fn interject_clear(state: &Arc<ServerState>, agent_key: &str) -> bool {
-    let Some((_, session_id)) = split_key(agent_key) else {
+    let Some((kind, session_id)) = split_key(agent_key) else {
         return false;
     };
-    let had = state.interject.clear(session_id);
+    let had = state.interject.clear_for(session_id, kind.into());
     if had {
         state.interject.persist();
         broadcast_agents_state(state);
@@ -526,13 +534,11 @@ pub(super) fn interject_clear(state: &Arc<ServerState>, agent_key: &str) -> bool
 
 /// `(queued entries, their full text)` for a session.
 pub(super) fn interject_state(state: &Arc<ServerState>, agent_key: &str) -> (u64, String) {
-    let Some((_, session_id)) = split_key(agent_key) else {
+    let Some((kind, session_id)) = split_key(agent_key) else {
         return (0, String::new());
     };
-    (
-        state.interject.pending_count(session_id) as u64,
-        state.interject.queued_text(session_id),
-    )
+    let (entries, text) = state.interject.view(session_id, kind.into(), false);
+    (entries as u64, text)
 }
 
 /// The phone an `ios:<phoneId>` receipt channel names.
@@ -698,6 +704,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn phone_query_and_clear_respect_numbered_codex_ownership() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = super::super::test_state(directory.path());
+        let sid = "shared";
+        let codex = agent_key(AgentKind::Codex, sid);
+        let other = agent_key(AgentKind::Claude, sid);
+        state.interject.reserve_feishu_append()(sid, "original", "owner").unwrap();
+        assert_eq!(interject_state(&state, &other), (0, String::new()));
+        assert!(!interject_clear(&state, &other));
+        assert_eq!(interject_state(&state, &codex), (1, "original".into()));
+        assert!(interject_clear(&state, &codex));
+        assert_eq!(interject_state(&state, &codex), (0, String::new()));
     }
 
     #[tokio::test]

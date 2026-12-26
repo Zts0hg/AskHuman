@@ -159,6 +159,19 @@ struct Persisted {
     active: Vec<AgentRecord>,
     #[serde(default)]
     ended: Vec<AgentRecord>,
+    #[serde(
+        default,
+        rename = "codexGuards",
+        skip_serializing_if = "HashMap::is_empty"
+    )]
+    codex_guards: HashMap<String, CodexGuard>,
+}
+
+/// Only negative evidence survives a restart. An old check can never authorize a send.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct CodexGuard {
+    blocked: bool,
+    closed: VecDeque<String>,
 }
 
 fn remember_closed_turn(ids: &mut VecDeque<String>, id: &str) {
@@ -206,6 +219,14 @@ struct CodexChecks {
     latest: Option<(u64, ThreadState)>,
 }
 
+#[cfg(target_os = "macos")]
+impl CodexChecks {
+    fn blocks_work(&self) -> bool {
+        self.latest
+            .is_some_and(|(_, state)| state != ThreadState::Working)
+    }
+}
+
 // Only the registry owns these lifetimes. A suspended tool can wait for
 // input through later polls of the same turn, but its delayed metadata must
 // not replace a newer tool display.
@@ -217,6 +238,9 @@ struct CodexPolls {
     display: Arc<()>,
     // A restored interjection can be read before the first tool registers its session.
     receipt_seq: Option<u64>,
+    // The first hook response must not wait for a disk write. Its registration
+    // saves the cleared guard even if the tool and the old work were anonymous.
+    guard_cleared: bool,
 }
 
 #[derive(Default)]
@@ -247,6 +271,31 @@ struct Inner {
 }
 
 impl Inner {
+    #[cfg(target_os = "macos")]
+    fn clear_codex_check(&mut self, sid: &str) -> bool {
+        self.codex_checks
+            .remove(sid)
+            .is_some_and(|c| c.blocks_work())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn codex_guard(&self, record: &AgentRecord) -> Option<CodexGuard> {
+        if record.kind != AgentKind::Codex || record.terminal.as_deref() == Some("codex-app") {
+            return None;
+        }
+        let sid = &record.session_id;
+        let blocked = self
+            .codex_checks
+            .get(sid)
+            .is_some_and(CodexChecks::blocks_work);
+        let closed = self
+            .closed_codex_turns
+            .get(sid)
+            .cloned()
+            .unwrap_or_default();
+        (blocked || !closed.is_empty()).then_some(CodexGuard { blocked, closed })
+    }
+
     #[cfg(target_os = "macos")]
     fn end_codex_polls(&mut self, sid: &str) {
         if let Some(id) = self.codex_polls.remove(sid).and_then(|p| p.turn_id) {
@@ -375,6 +424,10 @@ impl Inner {
 /// daemon 内唯一的 agent 注册表（线程安全）。
 pub struct AgentRegistry {
     inner: Mutex<Inner>,
+    // An in-memory registry must never write into the account running a test.
+    file: Option<std::path::PathBuf>,
+    // Serialize checkpoint and lifecycle writes, independently of hook admission.
+    saved_guards: Mutex<HashMap<String, CodexGuard>>,
     /// PID 缓存：(session_id, hint_pid) → 已解析的 agent PID。
     /// hook 发 ppid 来，daemon 从 ppid 向上 walk 找到 agent PID 后缓存，避免重复 walk。
     pid_cache: Mutex<std::collections::HashMap<(String, u32), Option<u32>>>,
@@ -588,6 +641,8 @@ impl AgentRegistry {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(Inner::default()),
+            file: None,
+            saved_guards: Mutex::default(),
             pid_cache: Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -598,7 +653,10 @@ impl AgentRegistry {
     }
 
     fn load_file(file: &std::path::Path, retention: &[(AgentKind, String, String, u64)]) -> Self {
-        let reg = Self::new();
+        let reg = Self {
+            file: Some(file.to_owned()),
+            ..Self::new()
+        };
         let Ok(text) = std::fs::read_to_string(file) else {
             return reg;
         };
@@ -673,6 +731,28 @@ impl AgentRegistry {
             seq += 1;
         }
         inner.next_seq = seq;
+        #[cfg(target_os = "macos")]
+        for (sid, guard) in &parsed.codex_guards {
+            if inner.record(AgentKind::Codex, sid).is_none() {
+                continue;
+            }
+            if guard.blocked {
+                // Check zero predates every check issued by this daemon. Restore the
+                // veto, never an idle result or an in-flight operation from the old one.
+                inner.codex_checks.insert(
+                    sid.clone(),
+                    CodexChecks {
+                        first: 0,
+                        latest: Some((0, ThreadState::Unverified)),
+                    },
+                );
+            }
+            if !guard.closed.is_empty() {
+                inner
+                    .closed_codex_turns
+                    .insert(sid.clone(), guard.closed.clone());
+            }
+        }
         let Inner { active, ended, .. } = &mut *inner;
         for record in active.iter_mut().chain(ended.iter_mut()) {
             if let Some(entry) = super::session_titles::get_entry(record.kind, &record.session_id) {
@@ -692,6 +772,7 @@ impl AgentRegistry {
             }
         }
         drop(inner);
+        *reg.saved_guards.lock().unwrap() = parsed.codex_guards;
         reg
     }
 
@@ -1173,10 +1254,13 @@ impl AgentRegistry {
             && matches!(event, LifecycleEvent::TurnStart | LifecycleEvent::Activity)
             && !same_turn_report
         {
-            inner.codex_checks.remove(session_id);
+            changed |= inner.clear_codex_check(session_id);
         }
         #[cfg(target_os = "macos")]
         if kind == AgentKind::Codex {
+            if let Some(polls) = inner.codex_polls.get_mut(session_id) {
+                changed |= std::mem::take(&mut polls.guard_cleared);
+            }
             match event {
                 LifecycleEvent::TurnEnd | LifecycleEvent::SessionEnd => {
                     inner.end_codex_polls(session_id);
@@ -1491,9 +1575,9 @@ impl AgentRegistry {
         let now = now_secs();
         let mut inner = self.inner.lock().unwrap();
         #[cfg(target_os = "macos")]
-        if kind == AgentKind::Codex {
-            inner.codex_checks.remove(session_id);
-        }
+        let resumed = kind == AgentKind::Codex && inner.clear_codex_check(session_id);
+        #[cfg(not(target_os = "macos"))]
+        let resumed = false;
         let existing = inner
             .active
             .iter()
@@ -1533,7 +1617,7 @@ impl AgentRegistry {
                     r.cwd = cwd;
                 }
             }
-            revived || !was_working || timing_changed || result_cleared
+            resumed || revived || !was_working || timing_changed || result_cleared
         } else {
             let seq = inner.alloc_seq(kind, session_id);
             let explicit_entry =
@@ -2588,6 +2672,19 @@ impl AgentRegistry {
                 _ => {}
             }
         }
+        // A daemon can exit before its next lifecycle save. Commit the observation
+        // before returning to the caller, without keeping the registry locked for I/O.
+        drop(inner);
+        if let Err(error) = self.save(Some(sid)) {
+            eprintln!("askhuman: cannot persist Codex work evidence: {error}");
+            let mut inner = self.inner.lock().unwrap();
+            if let Some(checks) = inner.codex_checks.get_mut(sid) {
+                if checks.latest == Some((check, state)) {
+                    checks.latest = Some((check, ThreadState::Unverified));
+                }
+            }
+            return false;
+        }
         true
     }
 
@@ -2635,10 +2732,11 @@ impl AgentRegistry {
             .map(str::to_owned);
         // A status read begun before this turn cannot close its waiting hook.
         // Another poll on the same turn must leave newer checks intact.
-        if current.is_none() && (turn_id.is_some() || !inner.codex_polls.contains_key(sid)) {
-            inner.codex_checks.remove(sid);
-        }
+        let cleared = current.is_none()
+            && (turn_id.is_some() || !inner.codex_polls.contains_key(sid))
+            && inner.clear_codex_check(sid);
         let polls = inner.codex_polls.entry(sid.to_owned()).or_default();
+        polls.guard_cleared |= cleared;
         if turn_id.is_some() {
             polls.turn_id = turn_id;
         }
@@ -2691,7 +2789,9 @@ impl AgentRegistry {
                 }
             }
             for record in &inner.active {
-                candidates.remove(&record.session_id);
+                if record.kind == AgentKind::Codex {
+                    candidates.remove(&record.session_id);
+                }
             }
             candidates
         });
@@ -2801,25 +2901,86 @@ impl AgentRegistry {
         (Value::Array(arr), extra)
     }
 
-    /// 持久化到 `~/.askhuman/agents.json`（原子写）。best-effort，失败静默。
+    /// Save ordinary records and their Codex guards in the same atomic replacement.
     pub fn persist(&self) {
+        if let Err(error) = self.save(None) {
+            eprintln!("askhuman: cannot persist agent registry: {error}");
+        }
+    }
+
+    fn save(&self, observed: Option<&str>) -> std::io::Result<()> {
+        let Some(path) = &self.file else {
+            return Ok(());
+        };
+        let mut saved = self.saved_guards.lock().unwrap();
         let inner = self.inner.lock().unwrap();
-        let data = Persisted {
-            active: inner.active.clone(),
-            ended: inner.ended.iter().cloned().collect(),
-        };
+        let mut data = Persisted::default();
+        #[cfg(target_os = "macos")]
+        if let Some(sid) = observed {
+            // A new turn may be waiting for its lifecycle save. Only its own
+            // observation may update the protection on the last saved record.
+            let Some(record) = inner.record(AgentKind::Codex, sid) else {
+                return Ok(());
+            };
+            let guard = inner.codex_guard(record);
+            if inner.codex_checks.get(sid).and_then(|c| c.latest).is_none()
+                || saved.get(sid) == guard.as_ref()
+            {
+                return Ok(());
+            }
+            data.codex_guards.clone_from(&saved);
+            if let Some(guard) = guard {
+                data.codex_guards.insert(sid.to_owned(), guard);
+            } else {
+                data.codex_guards.remove(sid);
+            }
+        } else {
+            data.codex_guards = inner
+                .active
+                .iter()
+                .chain(&inner.ended)
+                .filter_map(|r| {
+                    inner
+                        .codex_guard(r)
+                        .map(|guard| (r.session_id.clone(), guard))
+                })
+                .collect();
+        }
+        if observed.is_none() {
+            data.active.clone_from(&inner.active);
+            data.ended.extend(inner.ended.iter().cloned());
+        }
         drop(inner);
-        let Ok(json) = serde_json::to_string_pretty(&data) else {
-            return;
+        let json = if observed.is_some() {
+            // Inspection must not flush an unsaved heartbeat, title or history change.
+            // Keep even legacy records exactly as they were in the last ordinary save.
+            let mut current: serde_json::Map<String, Value> = match std::fs::read(path) {
+                Ok(bytes) => serde_json::from_slice(&bytes)?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Default::default(),
+                Err(error) => return Err(error),
+            };
+            if data.codex_guards.is_empty() {
+                current.remove("codexGuards");
+            } else {
+                current.insert(
+                    "codexGuards".into(),
+                    serde_json::to_value(&data.codex_guards)?,
+                );
+            }
+            serde_json::to_vec_pretty(&current)?
+        } else {
+            serde_json::to_vec_pretty(&data)?
         };
-        let path = paths::agents_file();
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            std::fs::create_dir_all(dir)?;
         }
         let tmp = path.with_extension(format!("json.tmp-{}", uuid::Uuid::new_v4()));
-        if std::fs::write(&tmp, json.as_bytes()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
+        if let Err(error) = std::fs::write(&tmp, json).and_then(|()| std::fs::rename(&tmp, path)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(error);
         }
+        *saved = data.codex_guards;
+        Ok(())
     }
 }
 
@@ -3416,6 +3577,224 @@ mod tests {
         assert!(r
             .with_codex_poll(sid, &observed("current", None), |_, _| ())
             .is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn load_legacy_codex_work(file: &std::path::Path) -> AgentRegistry {
+        let active = ["stale", "standalone"].map(|sid| {
+            serde_json::json!({
+                "kind": "codex", "sessionId": sid, "state": "working",
+                "activeTurnId": "prior", "startedAt": 100, "lastActivity": 101, "activeSince": 100
+            })
+        });
+        std::fs::write(file, serde_json::json!({"active": active}).to_string()).unwrap();
+        AgentRegistry::load_file(file, &[])
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restart_before_shutdown_preserves_only_disproved_codex_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("agents.json");
+        for state in [
+            ThreadState::Unverified,
+            ThreadState::Idle,
+            ThreadState::Unloaded,
+        ] {
+            let r = load_legacy_codex_work(&file);
+            let sid = "stale";
+            let check = r.begin_codex_check(sid).unwrap();
+            let finished = (state == ThreadState::Idle).then_some("prior");
+            assert!(r.record_codex_check(sid, check, state, finished));
+            assert!(r.with_codex_work(sid, || ()).is_err());
+            // No shutdown or lifecycle save between the observation and the restart.
+            drop(r);
+            let restored = AgentRegistry::load_file(&file, &[]);
+            assert!(restored.with_codex_work("standalone", || ()).is_ok());
+            assert!(restored.with_codex_work(sid, || ()).is_err(), "{state:?}");
+            let fresh = restored.begin_codex_check(sid).unwrap();
+            assert!(restored.codex_check_state(sid, fresh).is_none());
+            assert!(restored.with_codex_work(sid, || ()).is_err());
+            assert!(restored.record_codex_check(sid, fresh, ThreadState::Working, None));
+            assert!(restored.with_codex_work(sid, || ()).is_ok());
+            drop(restored);
+            assert!(AgentRegistry::load_file(&file, &[])
+                .with_codex_work(sid, || ())
+                .is_ok());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codex_checks_do_not_flush_activity_and_shutdown_keeps_the_latest_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("agents.json");
+        let r = load_legacy_codex_work(&file);
+        let sid = "stale";
+        let rows = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+        let before = rows();
+        r.inner.lock().unwrap().active[0].last_activity += 1;
+        let check = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, check, ThreadState::Unverified, None));
+        assert!(r.record_codex_check(sid, check, ThreadState::Idle, Some("prior")));
+        assert_eq!(rows()["active"], before["active"]);
+        r.persist();
+        drop(r);
+        let restored = AgentRegistry::load_file(&file, &[]);
+        assert!(restored.with_codex_work(sid, || ()).is_err());
+        assert_eq!(rows()["active"][0]["lastActivity"], 102);
+        assert_eq!(rows()["active"][0]["activeTurnId"], "prior");
+        assert_eq!(rows()["active"][0]["state"], "working");
+        assert!(restored.upsert_working(AgentKind::Codex, sid, None, None));
+        restored.persist();
+        drop(restored);
+        let next = AgentRegistry::load_file(&file, &[]);
+        assert!(next.with_codex_work(sid, || ()).is_ok());
+        assert!(next
+            .with_codex_poll(sid, &observed("prior", None), |_, _| ())
+            .is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_check_cannot_clear_a_guard_before_its_new_turn_is_saved() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("agents.json");
+        let r = load_legacy_codex_work(&file);
+        let sid = "stale";
+        let check = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, check, ThreadState::Idle, Some("prior")));
+        let new_turn = observed("next", None);
+        assert!(
+            r.apply_observed(
+                AgentKind::Codex,
+                LifecycleEvent::TurnStart,
+                sid,
+                None,
+                None,
+                101,
+                Some(&new_turn)
+            )
+            .changed
+        );
+        assert!(r.with_codex_work(sid, || ()).is_ok());
+        // A status check for another session races the lifecycle save of the new turn.
+        let other = r.begin_codex_check("standalone").unwrap();
+        assert!(r.record_codex_check("standalone", other, ThreadState::Unloaded, None));
+        let before_save = AgentRegistry::load_file(&file, &[]);
+        assert!(before_save.with_codex_work(sid, || ()).is_err());
+        r.persist();
+        let after_save = AgentRegistry::load_file(&file, &[]);
+        assert!(after_save.with_codex_work(sid, || ()).is_ok());
+        assert!(after_save.with_codex_work("standalone", || ()).is_err());
+        assert!(after_save
+            .with_codex_poll(sid, &new_turn, |_, _| ())
+            .is_some());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_codex_guard_write_withholds_permission_until_a_successful_checkpoint() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("agents.json");
+        let r = load_legacy_codex_work(&file);
+        let sid = "stale";
+        let check = r.begin_codex_check(sid).unwrap();
+        let backup = directory.path().join("backup.json");
+        std::fs::rename(&file, &backup).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!r.record_codex_check(sid, check, ThreadState::Idle, Some("prior")));
+        assert_eq!(
+            r.codex_check_state(sid, check),
+            Some(ThreadState::Unverified)
+        );
+        assert!(r.with_codex_work(sid, || ()).is_err());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::rename(&backup, &file).unwrap();
+        let fresh = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, fresh, ThreadState::Idle, Some("prior")));
+        drop(r);
+        assert!(AgentRegistry::load_file(&file, &[])
+            .with_codex_work(sid, || ())
+            .is_err());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_anonymous_first_tool_marks_a_restored_guard_for_saving_after_its_reply() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("agents.json");
+        let r = AgentRegistry::load_file(&file, &[]);
+        let sid = "anonymous";
+        assert!(r.upsert_working(AgentKind::Codex, sid, None, None));
+        r.persist();
+        let check = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, check, ThreadState::Idle, Some("prior")));
+        drop(r);
+        let restored = AgentRegistry::load_file(&file, &[]);
+        let tool = Observation {
+            tool_started: true,
+            ..Observation::default()
+        };
+        let display = restored
+            .with_codex_poll(sid, &tool, |_, display| display)
+            .unwrap();
+        assert!(
+            restored
+                .apply_observed_after_poll(
+                    AgentKind::Codex,
+                    LifecycleEvent::Activity,
+                    sid,
+                    None,
+                    None,
+                    0,
+                    Some(&tool),
+                    Some(&display)
+                )
+                .changed
+        );
+        restored.persist();
+        assert!(AgentRegistry::load_file(&file, &[])
+            .with_codex_work(sid, || ())
+            .is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restored_closed_codex_turn_admits_only_a_new_first_tool() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("agents.json");
+        let r = load_legacy_codex_work(&file);
+        let sid = "stale";
+        let check = r.begin_codex_check(sid).unwrap();
+        assert!(r.record_codex_check(sid, check, ThreadState::Idle, Some("prior")));
+        drop(r);
+        let restored = AgentRegistry::load_file(&file, &[]);
+        let poll = |id| restored.with_codex_poll(sid, &observed(id, None), |_, _| ());
+        assert!(poll("prior").is_none());
+        assert!(poll("current").is_some());
+        assert!(restored.with_codex_work(sid, || ()).is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_agent_with_the_same_id_cannot_hide_a_retired_cli_number() {
+        let r = reg();
+        let sid = "shared-id";
+        r.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::SessionEnd,
+            sid,
+            None,
+            None,
+            0,
+        );
+        let before = r.retired_codex_cli();
+        assert_eq!(before.len(), 1);
+        assert!(r.upsert_working(AgentKind::Claude, sid, None, None));
+        assert_eq!(r.retired_codex_cli(), before);
+        assert!(r.upsert_working(AgentKind::Codex, sid, None, None));
+        assert!(r.retired_codex_cli().is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -4881,6 +5260,7 @@ mod tests {
             serde_json::to_vec(&Persisted {
                 active: vec![],
                 ended,
+                ..Default::default()
             })
             .unwrap(),
         )
@@ -5178,6 +5558,7 @@ mod tests {
         let data = Persisted {
             active: inner.active.clone(),
             ended: inner.ended.iter().cloned().collect(),
+            ..Default::default()
         };
         drop(inner);
         let json = serde_json::to_string(&data).unwrap();
@@ -5215,6 +5596,7 @@ mod tests {
         let saved = serde_json::to_vec(&Persisted {
             active: inner.active.clone(),
             ended: inner.ended.iter().cloned().collect(),
+            ..Default::default()
         })
         .unwrap();
         let restored: Persisted = serde_json::from_slice(&saved).unwrap();
@@ -5252,6 +5634,7 @@ mod tests {
             serde_json::to_vec(&Persisted {
                 active: vec![],
                 ended,
+                ..Default::default()
             })
             .unwrap(),
         )
@@ -5283,6 +5666,7 @@ mod tests {
             serde_json::to_vec(&Persisted {
                 active: vec![failed_record("tile-draft-1")],
                 ended: vec![ended_draft, ended_real],
+                ..Default::default()
             })
             .unwrap(),
         )
