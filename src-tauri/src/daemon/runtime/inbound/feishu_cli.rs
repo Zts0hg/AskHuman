@@ -246,7 +246,9 @@ fn check_transition(observed: Option<ThreadState>, now_working: bool) -> Result<
         Some(ThreadState::Idle) => Ok(()),
         Some(ThreadState::Unloaded) => Err(SubmitOutcome::Unloaded),
         Some(ThreadState::Ambiguous) => Err(SubmitOutcome::Ambiguous),
-        Some(ThreadState::Unverified) => Err(SubmitOutcome::Unavailable),
+        Some(ThreadState::Unverified | ThreadState::HistoryUnavailable) => {
+            Err(SubmitOutcome::Unavailable)
+        }
         _ if now_working => Err(SubmitOutcome::Working),
         _ => Err(SubmitOutcome::Rejected),
     }
@@ -257,7 +259,11 @@ fn a_local_turn_start_before_submission_uses_the_working_path() {
     assert_eq!(check_transition(None, true), Err(SubmitOutcome::Working));
     assert_eq!(check_transition(Some(ThreadState::Idle), true), Ok(()));
     assert_eq!(check_transition(None, false), Err(SubmitOutcome::Rejected));
-    for state in [ThreadState::Unverified, ThreadState::Ambiguous] {
+    for state in [
+        ThreadState::Unverified,
+        ThreadState::HistoryUnavailable,
+        ThreadState::Ambiguous,
+    ] {
         for working in [true, false] {
             assert!(matches!(
                 check_transition(Some(state), working),
@@ -560,7 +566,7 @@ async fn send_receipt(config: &AppConfig, stage: IdleReceipt, lang: Lang) {
 pub(super) fn work_refusal(state: ThreadState, lang: Lang) -> String {
     let reason = match state {
         ThreadState::Unloaded => SubmitOutcome::Unloaded,
-        ThreadState::Unverified => SubmitOutcome::Unavailable,
+        ThreadState::Unverified | ThreadState::HistoryUnavailable => SubmitOutcome::Unavailable,
         ThreadState::Ambiguous => SubmitOutcome::Ambiguous,
         _ => SubmitOutcome::Rejected,
     };

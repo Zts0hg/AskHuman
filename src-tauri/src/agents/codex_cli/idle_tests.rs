@@ -599,7 +599,7 @@ async fn idle_without_input_permission_cannot_support_stale_work() {
     let (home, server) = fixture(vec![loaded(), denied]);
     let states = inspect_threads(&[home.path().to_owned()], &[SID.to_owned()]).await;
     server.await.unwrap();
-    assert_eq!(states.get(SID), Some(&ThreadState::Unverified));
+    assert_eq!(states.get(SID), Some(&ThreadState::HistoryUnavailable));
 }
 
 #[tokio::test]
@@ -646,8 +646,55 @@ async fn preflight_identifies_intervening_work_only_with_valid_history() {
         let mut states = vec![(ThreadState::Unverified, None)];
         if expected == SubmitOutcome::Working {
             states.push((ThreadState::Working, Some("current".to_owned())));
+        } else {
+            states.push((ThreadState::HistoryUnavailable, None));
         }
         assert_eq!(observations, states);
+    }
+}
+
+#[tokio::test]
+async fn an_interrupted_idle_check_has_a_terminal_observation_but_cannot_send() {
+    for (history, reason) in [
+        (Value::Null, SubmitOutcome::Unavailable),
+        (
+            json!({"data":[{"id":"previous","status":"invalid"}]}),
+            SubmitOutcome::Rejected,
+        ),
+        (json!({"data":[]}), SubmitOutcome::Unavailable),
+    ] {
+        let steps = vec![loaded(), metadata(), ("thread/turns/list", history)];
+        let (home, server) = fixture(steps.clone());
+        let mut seen = Vec::new();
+        let result = super::submit_idle(
+            &[home.path().to_owned()],
+            SID,
+            BODY,
+            || 7,
+            |check, state, id| {
+                assert!(id.is_none());
+                seen.push((check, state));
+                Ok(())
+            },
+            |_, _| panic!("incomplete history cannot authorize delivery"),
+        )
+        .await;
+        server.await.unwrap();
+        assert!(matches!(result, Err(actual) if actual == reason));
+        assert_eq!(
+            seen,
+            [
+                (7, ThreadState::Unverified),
+                (7, ThreadState::HistoryUnavailable)
+            ]
+        );
+        let (home, server) = fixture(steps);
+        let observations = inspect_threads(&[home.path().to_owned()], &[SID.to_owned()]).await;
+        server.await.unwrap();
+        assert_eq!(
+            observations.get(SID),
+            Some(&ThreadState::HistoryUnavailable)
+        );
     }
 }
 
