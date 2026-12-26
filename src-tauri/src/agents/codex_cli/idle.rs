@@ -447,5 +447,5 @@ mod tests;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use tests::{
     active_target_fixture, idle_target_fixture, incomplete_idle_fixture, missing_target_fixture,
-    paused_unload_fixture, preflight_fixture,
+    paused_unload_fixture, preflight_fixture, running_target_fixture,
 };

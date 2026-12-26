@@ -493,6 +493,7 @@ async fn resolve_msg_target(
     channel_id: &str,
     sel: Option<u64>,
     action: &MsgAction,
+    _guard: Option<FeishuRequest>,
     config: &AppConfig,
     lang: Lang,
 ) -> Option<(AgentKind, String)> {
@@ -514,8 +515,10 @@ async fn resolve_msg_target(
     // Its queue has the same sender and durability rules on both sides of eviction.
     #[cfg(target_os = "macos")]
     if let Some(row) = retired.iter().find(|row| row["seq"] == id) {
-        let Ok(_request) = state.begin_feishu_request(channel_id) else {
-            return None;
+        // The number may have retired while the command waited for its turn.
+        let _request = match _guard {
+            Some(request) => request,
+            None => state.begin_feishu_request(channel_id).ok()??,
         };
         if let Some(text) = feishu_cli::retired_queue_reply(state, row, action, config, lang) {
             if status_binding_current(state, channel_id, config) {
@@ -572,9 +575,15 @@ async fn handle_msg_cmd(
     _event: &serde_json::Value,
 ) {
     let numbered = cfg!(target_os = "macos") && channel_id == "feishu" && sel.is_some();
-    // Protect submissions while waiting in listener order. Only retained queue
-    // operations need a guard at lookup. Ordinary composer and usage replies do not.
-    let _request = if numbered && matches!(action, MsgAction::Send(_)) {
+    // Protect submissions and retained queue controls before the first wait.
+    // Ordinary usage and composer replies leave the idle timer alone.
+    #[cfg(target_os = "macos")]
+    let protected = numbered
+        && (matches!(action, MsgAction::Send(_))
+            || sel.is_some_and(|seq| state.agents.retained_codex_number(seq)));
+    #[cfg(not(target_os = "macos"))]
+    let protected = false;
+    let request = if protected {
         let Ok(request) = state.begin_feishu_request(channel_id) else {
             return;
         };
@@ -621,7 +630,7 @@ async fn handle_msg_cmd(
                 }
             }
             let Some((kind, sid)) =
-                resolve_msg_target(state, channel_id, sel, action, config, lang).await
+                resolve_msg_target(state, channel_id, sel, action, None, config, lang).await
             else {
                 return;
             };
@@ -633,7 +642,7 @@ async fn handle_msg_cmd(
         // Open a composer for a messageable session, or show its pending queue.
         (Some(_), action @ MsgAction::Inspect) => {
             let Some((kind, sid)) =
-                resolve_msg_target(state, channel_id, sel, &action, config, lang).await
+                resolve_msg_target(state, channel_id, sel, &action, request, config, lang).await
             else {
                 return;
             };
@@ -662,7 +671,7 @@ async fn handle_msg_cmd(
             handle_msg_compose_auto(state, channel_id, config, lang).await;
         }
         (_, MsgAction::Withdraw) => {
-            handle_msg_clear_cmd(state, channel_id, sel, config, lang).await;
+            handle_msg_clear_cmd(state, channel_id, sel, request, config, lang).await;
         }
     }
 }
@@ -767,10 +776,11 @@ impl QueuedReceipt {
         text: &str,
         owner: &str,
         lang: Lang,
+        observed: Option<(u64, &str)>,
     ) -> Result<(usize, Self), String> {
         let (mut sessions, enqueue) = state
             .agents
-            .with_codex_work(session_id, || {
+            .with_codex_interjection(session_id, observed, || {
                 (
                     state.feishu_queued.lock().unwrap(),
                     state.interject.reserve_feishu_append(),
@@ -1011,7 +1021,8 @@ fn deliver_msg_with_receipt(
         .as_ref()
         .filter(|_| feishu_cli::cli_target(record, crate::codex_desktop::queue_send_available))
     {
-        let (count, receipt) = QueuedReceipt::append(state, session_id, content, owner, lang)?;
+        let (count, receipt) =
+            QueuedReceipt::append(state, session_id, content, owner, lang, None)?;
         (count, Some(receipt))
     } else {
         (append(), None)
@@ -1613,11 +1624,20 @@ async fn handle_msg_clear_cmd(
     state: &Arc<ServerState>,
     channel_id: &str,
     sel: Option<u64>,
+    request: Option<FeishuRequest>,
     config: &AppConfig,
     lang: Lang,
 ) {
-    let Some((kind, sid)) =
-        resolve_msg_target(state, channel_id, sel, &MsgAction::Withdraw, config, lang).await
+    let Some((kind, sid)) = resolve_msg_target(
+        state,
+        channel_id,
+        sel,
+        &MsgAction::Withdraw,
+        request,
+        config,
+        lang,
+    )
+    .await
     else {
         return;
     };
@@ -4036,6 +4056,43 @@ mod status_page_tests {
             "sender": {"sender_id": {"open_id": "test-owner"}},
             "message": {"chat_type": "p2p", "message_type": "text", "content": r#"{"text":"/status"}"#}
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn retained_queue_controls_hold_activity_before_the_first_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.active.store(0, Ordering::SeqCst);
+        state.agents.apply_event(
+            AgentKind::Codex,
+            crate::agents::LifecycleEvent::TurnEnd,
+            "retired",
+            None,
+            None,
+            now_secs() - 7200,
+        );
+        assert!(state.agents.ttl_sweep());
+        let mut messages = Vec::new();
+        with_fake_feishu(&state, &mut messages, None, async {
+            state.config.lock().unwrap().channels.auto_activation = true;
+            let event = status_event();
+            let _busy = state.inbound_listeners.feishu_numbered.lock().await;
+            for (command, held) in [
+                ("/msg 1", 1),
+                ("/msg-clear 1", 1),
+                ("/msg 7", 0),
+                ("/msg-clear 7", 0),
+            ] {
+                let mut request = Box::pin(handle_inbound(&state, "feishu", Some(command), &event));
+                assert!(!receipt_ready(request.as_mut()));
+                assert_eq!(state.active.load(Ordering::SeqCst), held, "{command}");
+                drop(request);
+                assert_eq!(state.active.load(Ordering::SeqCst), 0);
+            }
+        })
+        .await;
+        assert!(messages.is_empty());
     }
 
     #[cfg(target_os = "macos")]
