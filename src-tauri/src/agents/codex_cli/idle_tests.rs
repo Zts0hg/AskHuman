@@ -224,6 +224,17 @@ pub(crate) fn idle_target_fixture() -> (TempDir, JoinHandle<()>, &'static str, &
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn running_target_fixture(
+    pause: Option<std::sync::Arc<tokio::sync::Barrier>>,
+) -> (TempDir, JoinHandle<()>, &'static str) {
+    let (dir, server) = fixture_with_pause(
+        vec![loaded(), metadata(), history(json!([]))],
+        pause.map(|barrier| ("thread/turns/list", barrier)),
+    );
+    (dir, server, SID)
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn active_target_fixture() -> (TempDir, JoinHandle<()>, &'static str) {
     let mut target = metadata();
     target.1["thread"]["status"]["type"] = json!("active");

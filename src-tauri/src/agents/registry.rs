@@ -2743,13 +2743,41 @@ impl AgentRegistry {
         sid: &str,
         append: impl FnOnce() -> T,
     ) -> Result<T, ThreadState> {
+        self.with_codex_interjection(sid, None, append)
+    }
+
+    /// Only the numbered command that saw an identified running turn in its
+    /// own preflight may reserve a queue before the working hook arrives.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn with_codex_interjection<T>(
+        &self,
+        sid: &str,
+        observed: Option<(u64, &str)>,
+        append: impl FnOnce() -> T,
+    ) -> Result<T, ThreadState> {
         let inner = self.inner.lock().unwrap();
-        if let Some((_, status)) = inner.codex_checks.get(sid).and_then(|c| c.latest) {
+        let latest = inner.codex_checks.get(sid).and_then(|c| c.latest);
+        if let Some((_, status)) = latest {
             if status != ThreadState::Working {
                 return Err(status);
             }
         }
-        if !inner.active.iter().any(|r| {
+        if let Some((check, id)) = observed {
+            let cli = inner.record(AgentKind::Codex, sid).map_or_else(
+                || inner.evicted_codex_cli.contains_key(sid),
+                |r| {
+                    r.terminal.as_deref() != Some("codex-app")
+                        && !r.closed_turn_ids.iter().any(|closed| closed == id)
+                },
+            );
+            if !cli
+                || latest != Some((check, ThreadState::Working))
+                || inner.active_turn(AgentKind::Codex, sid) != Some(id)
+                || inner.codex_turn_closed(sid, id)
+            {
+                return Err(ThreadState::Idle);
+            }
+        } else if !inner.active.iter().any(|r| {
             r.kind == AgentKind::Codex && r.state == AgentState::Working && r.session_id == sid
         }) {
             return Err(ThreadState::Idle);
@@ -2821,6 +2849,18 @@ impl AgentRegistry {
         let checks = inner.codex_checks.get(sid)?;
         let (last, state) = checks.latest?;
         (checks.first <= check && check <= last).then_some(state)
+    }
+
+    /// Identify retained queue work before the listener can wait. The full lookup
+    /// after activation still checks the current registration and native binding.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn retained_codex_number(&self, seq: u64) -> bool {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .ended
+            .iter()
+            .any(|row| row.seq == seq && RetiredCodexCli::candidate(row).is_some())
+            || inner.evicted_codex_cli.values().any(|row| row.seq == seq)
     }
 
     /// Capture both halves of the Feishu view in one critical section. No profile

@@ -6,7 +6,7 @@ mod idle;
 #[cfg(all(test, target_os = "macos"))]
 pub(crate) use idle::{
     active_target_fixture, idle_target_fixture, incomplete_idle_fixture, missing_target_fixture,
-    paused_unload_fixture, preflight_fixture,
+    paused_unload_fixture, preflight_fixture, running_target_fixture,
 };
 #[cfg(target_os = "macos")]
 pub(crate) use idle::{inspect_threads, submit_idle, SubmitOutcome, ThreadState};
