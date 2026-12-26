@@ -1076,6 +1076,7 @@ fn read_receipts(
     let crate::agents::interject::ReadReceipts {
         channels,
         feishu_owners,
+        unscoped_feishu,
     } = receipts;
     let feishu = channels
         .iter()
@@ -1107,7 +1108,8 @@ fn read_receipts(
                 // A batch may span a rebind. Send one generic read only for the current
                 // sender's own numbered input, or keep the legacy unnumbered behavior.
                 let current = state.config_snapshot();
-                if feishu_owners.is_empty()
+                if unscoped_feishu
+                    || feishu_owners.is_empty()
                     || (seq != 0
                         && current.channels.feishu.enabled
                         && feishu_owners.contains(&feishu_queue_owner(&current)))
