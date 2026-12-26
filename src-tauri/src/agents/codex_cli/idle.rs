@@ -68,7 +68,11 @@ async fn loaded(server: &mut Connection) -> Result<HashSet<String>, SubmitOutcom
     }
 }
 
-async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOutcome> {
+async fn require_idle(
+    server: &mut Connection,
+    sid: &str,
+    observe: &mut impl FnMut(ThreadState, Option<&str>) -> Result<(), SubmitOutcome>,
+) -> Result<(), SubmitOutcome> {
     let response = server
         .exchange("thread/read", json!({"threadId":sid,"includeTurns":false}))
         .await
@@ -79,6 +83,10 @@ async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOu
     if response.get("error").is_some() || nonblank(&thread["id"]).is_none() {
         return Err(SubmitOutcome::Unavailable);
     }
+    let mut refuse = |state, outcome| {
+        observe(state, None)?;
+        Err(outcome)
+    };
     // Shared TUI sessions can use the vscode source. A child can inherit the
     // same originator, but its source is a nested subAgent object.
     if thread["id"] != sid
@@ -86,7 +94,7 @@ async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOu
         || !matches!(thread["source"].as_str(), Some("cli" | "vscode"))
         || !thread["parentThreadId"].is_null()
     {
-        return Err(SubmitOutcome::Unloaded);
+        return refuse(ThreadState::Mismatched, SubmitOutcome::Unloaded);
     }
     match thread["status"]["type"].as_str() {
         Some("idle")
@@ -97,9 +105,9 @@ async fn require_idle(server: &mut Connection, sid: &str) -> Result<(), SubmitOu
         {
             Ok(())
         }
-        Some("active") => Err(SubmitOutcome::Working),
-        Some("notLoaded") => Err(SubmitOutcome::Unloaded),
-        Some("idle") => Err(SubmitOutcome::Rejected),
+        Some("active") => refuse(ThreadState::Working, SubmitOutcome::Working),
+        Some("notLoaded") => refuse(ThreadState::Unloaded, SubmitOutcome::Unloaded),
+        Some("idle") => refuse(ThreadState::HistoryUnavailable, SubmitOutcome::Rejected),
         _ => Err(SubmitOutcome::Unavailable),
     }
 }
@@ -162,6 +170,9 @@ pub(crate) enum ThreadState {
     Ambiguous,
     Idle,
     Working,
+    /// The service returned a different identity or a non-CLI thread.
+    Mismatched,
+    /// The selected service explicitly reported the original CLI thread as not loaded.
     Unloaded,
 }
 
@@ -239,20 +250,7 @@ async fn preflight(
     sid: &str,
     mut observe: impl FnMut(ThreadState, Option<&str>) -> Result<(), SubmitOutcome>,
 ) -> Result<String, SubmitOutcome> {
-    if let Err(reason) = require_idle(server, sid).await {
-        if reason == SubmitOutcome::Unavailable {
-            return Err(reason);
-        }
-        observe(
-            match reason {
-                SubmitOutcome::Working => ThreadState::Working,
-                SubmitOutcome::Unloaded => ThreadState::Unloaded,
-                _ => ThreadState::HistoryUnavailable,
-            },
-            None,
-        )?;
-        return Err(reason);
-    }
+    require_idle(server, sid, &mut observe).await?;
     // An idle TUI already contradicts stale work. Do not let a concurrent command
     // enqueue against that report while history is pending, missing or malformed.
     observe(ThreadState::Unverified, None)?;

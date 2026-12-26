@@ -856,8 +856,17 @@ pub(super) async fn ensure_select_route_for(
     }
     mids.sort();
     mids.dedup();
-    if let Some(h) = routes.get(channel_id) {
-        if h.router.is_same_alive(&router) && h.mids == mids {
+    if let Some(h) = routes
+        .get_mut(channel_id)
+        .filter(|h| h.router.is_same_alive(&router))
+    {
+        if h.mids == mids {
+            return;
+        }
+        if let WatchRouterRef::FeishuSelect(_, cards) = &h.router {
+            // The reader may already have cloned the sender or queued an earlier page's click.
+            cards.replace(&mids);
+            h.mids = mids;
             return;
         }
     }
@@ -867,6 +876,7 @@ pub(super) async fn ensure_select_route_for(
     let router_ref: WatchRouterRef = match &router {
         WatchChannelRouter::Feishu(r) => {
             let mut routed = r.register();
+            let cards = routed.card_routes();
             for mid in &mids {
                 routed.set_active(Some(mid), "");
             }
@@ -884,7 +894,7 @@ pub(super) async fn ensure_select_route_for(
                     }
                 }
             });
-            WatchRouterRef::Feishu(Arc::downgrade(r))
+            WatchRouterRef::FeishuSelect(Arc::downgrade(r), cards)
         }
         WatchChannelRouter::DingTalk(r) => {
             let mut routed = r.register();
@@ -995,15 +1005,17 @@ pub(super) async fn ensure_select_route_for(
 }
 
 #[cfg(all(test, target_os = "macos"))]
-#[tokio::test]
-async fn feishu_status_pages_survive_a_late_route_refresh_and_stay_removed() {
+async fn feishu_select_fixture(
+    state: &Arc<ServerState>,
+) -> (
+    tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    Arc<FsRouter>,
+) {
     use http_body_util::Full;
     use hyper::{body::Incoming, service::service_fn, Request, Response};
     use hyper_util::rt::TokioIo;
     use std::convert::Infallible;
 
-    let dir = tempfile::tempdir().unwrap();
-    let state = test_state(dir.path());
     state.select.pickers.lock().unwrap().clear();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1015,25 +1027,6 @@ async fn feishu_status_pages_survive_a_late_route_refresh_and_stay_removed() {
     bot.app_secret = "test".into();
     bot.open_id = "owner".into();
     *state.config.lock().unwrap() = config.clone();
-    let page = |id: &str| PickerEntry {
-        channel: "feishu".into(),
-        message_id: id.into(),
-        kind: PickerKind::Status,
-        title: "Status".into(),
-        options: vec![format!("session-{id}")],
-        payload: Some("response".into()),
-        created_at: now_secs(),
-        posted_ms: now_ms(),
-    };
-    register_picker(&state, page("F1"));
-
-    // Both refreshes have seen only F1. Hold the connection gate until a newer
-    // refresh installs both pages on the shared loopback router.
-    let gate = state.fs_router.begin_connect().await;
-    let mut stale = std::pin::pin!(ensure_select_routes(&state));
-    let mut stale_after_removal = std::pin::pin!(ensure_select_routes(&state));
-    assert!(futures_util::poll!(stale.as_mut()).is_pending());
-    assert!(futures_util::poll!(stale_after_removal.as_mut()).is_pending());
     let serve = async {
         let (socket, _) = listener.accept().await.unwrap();
         let service = service_fn(|_: Request<Incoming>| async move {
@@ -1051,13 +1044,44 @@ async fn feishu_status_pages_survive_a_late_route_refresh_and_stay_removed() {
         let (socket, _) = listener.accept().await.unwrap();
         tokio_tungstenite::accept_async(socket).await.unwrap()
     };
-    let (_socket, router) = tokio::join!(serve, FsRouter::connect(&config.channels.feishu));
-    let router = router.unwrap();
+    let (socket, router) = tokio::join!(serve, FsRouter::connect(&config.channels.feishu));
+    (socket, router.unwrap())
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn feishu_status_page(id: &str) -> PickerEntry {
+    PickerEntry {
+        channel: "feishu".into(),
+        message_id: id.into(),
+        kind: PickerKind::Status,
+        title: "Status".into(),
+        options: vec![format!("session-{id}")],
+        payload: Some("response".into()),
+        created_at: now_secs(),
+        posted_ms: now_ms(),
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn feishu_status_pages_survive_a_late_route_refresh_and_stay_removed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let (_socket, router) = feishu_select_fixture(&state).await;
+    register_picker(&state, feishu_status_page("F1"));
+
+    // Both refreshes have seen only F1. Hold the connection gate until a newer
+    // refresh installs both pages on the shared loopback router.
+    let gate = state.fs_router.begin_connect().await;
+    let mut stale = std::pin::pin!(ensure_select_routes(&state));
+    let mut stale_after_removal = std::pin::pin!(ensure_select_routes(&state));
+    assert!(futures_util::poll!(stale.as_mut()).is_pending());
+    assert!(futures_util::poll!(stale_after_removal.as_mut()).is_pending());
     assert!(matches!(
         gate.install(&router, || false),
         conn_slot::Installed::Shared { .. }
     ));
-    register_picker(&state, page("F2"));
+    register_picker(&state, feishu_status_page("F2"));
     ensure_select_routes(&state).await;
     let installed = || {
         let routes = state.select.routes.lock().unwrap();
@@ -1075,6 +1099,59 @@ async fn feishu_status_pages_survive_a_late_route_refresh_and_stay_removed() {
     ensure_select_routes(&state).await;
     stale_after_removal.await;
     assert!(!state.select.routes.lock().unwrap().contains_key("feishu"));
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn feishu_status_page_refresh_preserves_queued_and_in_flight_callbacks() {
+    use crate::feishu::router::{CardAck, FsInbound};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let (_socket, router) = feishu_select_fixture(&state).await;
+    let gate = state.fs_router.begin_connect().await;
+    assert!(matches!(
+        gate.install(&router, || false),
+        conn_slot::Installed::Shared { .. }
+    ));
+    drop(gate);
+    register_picker(&state, feishu_status_page("F1"));
+    ensure_select_routes(&state).await;
+    let owner = || state.select.routes.lock().unwrap()["feishu"].stop.clone();
+    let original = owner();
+    let captured = router.test_card_sink("F1").unwrap();
+    let click = || {
+        // An out-of-range button still gets an explicit ACK without sending a detail message.
+        let data = serde_json::json!({
+            "operator": {"open_id": "owner"},
+            "context": {"open_message_id": "F1"},
+            "action": {"value": {"select": 1}}
+        });
+        let (ack, response) = CardAck::for_test();
+        captured.send(FsInbound::Card { data, ack }).unwrap();
+        response
+    };
+    // Keep the first click queued on this single-thread runtime while installing the next page.
+    let queued = click();
+    register_picker(&state, feishu_status_page("F2"));
+    ensure_select_routes(&state).await;
+    assert!(Arc::ptr_eq(&original, &owner()));
+    for mid in ["F1", "F2"] {
+        assert!(captured.same_channel(&router.test_card_sink(mid).unwrap()));
+    }
+    // The reader cloned this sender before the refresh but only now submits its callback.
+    let in_flight = click();
+    assert_eq!(queued.await.unwrap(), None);
+    assert_eq!(in_flight.await.unwrap(), None);
+
+    remove_picker(&state, "feishu", "F1");
+    ensure_select_routes(&state).await;
+    assert!(router.test_card_sink("F1").is_none());
+    assert!(captured.same_channel(&router.test_card_sink("F2").unwrap()));
+    remove_picker(&state, "feishu", "F2");
+    ensure_select_routes(&state).await;
+    captured.closed().await;
+    assert!(router.test_card_sink("F2").is_none());
 }
 
 /// 处理飞书单选卡 / 确认卡点击。
