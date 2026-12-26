@@ -510,18 +510,21 @@ async fn resolve_msg_target(
     };
     #[cfg(not(target_os = "macos"))]
     let snapshot = state.agents.snapshot();
-    let Some(rec) = crate::autochannel::find_by_seq(&snapshot, id) else {
-        // An evicted number can still carry unread text. Never open a composer or
-        // run the general session-ID queue operations on a retained registration.
-        #[cfg(target_os = "macos")]
-        if let Some(row) = retired.iter().find(|row| row["seq"] == id) {
-            if let Some(text) = feishu_cli::retired_queue_reply(state, row, action, config, lang) {
-                if status_binding_current(state, channel_id, config) {
-                    let _ = reply_channel_text(channel_id, config, &text).await;
-                }
-            }
+    // A retained number also appears in recent history until the history fills up.
+    // Its queue has the same sender and durability rules on both sides of eviction.
+    #[cfg(target_os = "macos")]
+    if let Some(row) = retired.iter().find(|row| row["seq"] == id) {
+        let Ok(_request) = state.begin_feishu_request(channel_id) else {
             return None;
+        };
+        if let Some(text) = feishu_cli::retired_queue_reply(state, row, action, config, lang) {
+            if status_binding_current(state, channel_id, config) {
+                let _ = reply_channel_text(channel_id, config, &text).await;
+            }
         }
+        return None;
+    }
+    let Some(rec) = crate::autochannel::find_by_seq(&snapshot, id) else {
         let text = crate::i18n::tr(lang, "autoChannel.statusDetailNotFound")
             .replace("{id}", &id.to_string())
             .replace("{p}", prefix);
@@ -568,7 +571,10 @@ async fn handle_msg_cmd(
     lang: Lang,
     _event: &serde_json::Value,
 ) {
-    let request = if sel.is_some() {
+    let numbered = cfg!(target_os = "macos") && channel_id == "feishu" && sel.is_some();
+    // Protect submissions while waiting in listener order. Only retained queue
+    // operations need a guard at lookup. Ordinary composer and usage replies do not.
+    let _request = if numbered && matches!(action, MsgAction::Send(_)) {
         let Ok(request) = state.begin_feishu_request(channel_id) else {
             return;
         };
@@ -576,22 +582,20 @@ async fn handle_msg_cmd(
     } else {
         None
     };
-    // Keep the listener's order across reconnects, including time spent activating
-    // the channel. Waiting commands already count against automatic idle exit.
-    let _order = if request.is_some() {
+    let _order = if numbered {
         Some(state.inbound_listeners.feishu_numbered.lock().await)
     } else {
         None
     };
     #[cfg(target_os = "macos")]
-    if request.is_some() && !feishu_command_current(state, config, _event) {
+    if numbered && !feishu_command_current(state, config, _event) {
         return;
     }
     // `/msg` 插话＝在该渠道主动参与 → 设为活跃槽（用户决策）。
-    if request.is_none() || action_binding_current(state, channel_id, config) {
+    if !numbered || action_binding_current(state, channel_id, config) {
         activate_channel_on_action(state, channel_id, config, lang).await;
     }
-    if request.is_some() && !status_binding_current(state, channel_id, config) {
+    if numbered && !status_binding_current(state, channel_id, config) {
         return;
     }
     match (sel, action) {
@@ -4037,6 +4041,13 @@ mod status_page_tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn retained_feishu_number_can_inspect_and_withdraw_before_the_next_submission() {
+        for later in [0, 9, 10, 20] {
+            check_retained_queue(later).await;
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn check_retained_queue(later: usize) {
         use crate::agents::LifecycleEvent;
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
@@ -4054,7 +4065,7 @@ mod status_page_tests {
             let owner = feishu_queue_owner(&state.config_snapshot());
             state.interject.append_feishu(sid, "withdraw this", &owner);
             assert!(state.agents.ttl_sweep());
-            for i in 0..20 {
+            for i in 0..later {
                 state.agents.apply_event(
                     AgentKind::Claude,
                     LifecycleEvent::SessionEnd,
@@ -4065,27 +4076,35 @@ mod status_page_tests {
                 );
             }
             assert!(!state.agents.prune_interjections(&state.interject));
-            assert!(crate::autochannel::find_by_seq(&state.agents.snapshot(), 1).is_none());
+            let before = state.agents.snapshot();
             let event = status_event();
+            state
+                .interject
+                .append_feishu(sid, "another sender", "unrelated");
+            state
+                .interject
+                .append(sid, "other channel", vec![], Some("slack"));
             let mut other = event.clone();
             other["sender"]["sender_id"]["open_id"] = json!("former-owner");
             handle_inbound(&state, "feishu", Some("/msg-clear 1"), &other).await;
             for cmd in ["/msg 1", "/msg-clear 1", "/msg 1"] {
                 handle_inbound(&state, "feishu", Some(cmd), &event).await;
             }
-            assert!(state
-                .interject
-                .take_idle_feishu(sid, &owner)
-                .unwrap()
-                .is_none());
-            assert!(crate::autochannel::find_by_seq(&state.agents.snapshot(), 1).is_none());
+            assert_eq!(state.interject.view_numbered_feishu(sid, &owner).0, 0);
+            assert_eq!(
+                state.interject.queued_text(sid),
+                "another sender\n\nother channel"
+            );
+            assert_eq!(
+                crate::autochannel::find_by_seq(&state.agents.snapshot(), 1).is_some(),
+                crate::autochannel::find_by_seq(&before, 1).is_some()
+            );
         })
         .await;
         assert_eq!(messages.len(), 3);
-        assert!(messages[0].1["text"]
-            .as_str()
-            .unwrap()
-            .contains("withdraw this"));
+        let echo = messages[0].1["text"].as_str().unwrap();
+        assert!(echo.contains("withdraw this"));
+        assert!(!echo.contains("another sender") && !echo.contains("other channel"));
         for (n, key) in [(1, "autoChannel.msgCleared"), (2, "autoChannel.msgNone")] {
             assert_eq!(messages[n].1["text"], crate::i18n::tr(Lang::current(), key));
         }

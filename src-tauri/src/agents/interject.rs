@@ -235,7 +235,8 @@ struct Entry {
     // A poll has already removed its batch. Other queue saves must still see
     // the complete mixed batch until the frame succeeds or is requeued.
     hook: Weak<Vec<InterjectEntry>>,
-    hook_channels: Vec<String>,
+    // Capture the channels of a mixed batch before later appends join the queue.
+    batch_channels: Vec<String>,
     handoff: HashSet<String>,
     answer_request: Option<String>,
     /// 待送达条目（弹窗提交＝整体覆盖；IM `/msg`＝追加；消费时按空行拼接一次性送达）。
@@ -250,14 +251,24 @@ struct Entry {
 }
 
 impl Entry {
+    // An answer keeps its rendered entries until the terminal commit. Only
+    // unselected entries can still be edited or withdrawn after the checkpoint.
+    fn answer_in_flight(&self) -> bool {
+        self.answer_request.is_some() && self.writing.strong_count() != 0
+    }
+
+    fn pending(&self) -> impl Iterator<Item = &InterjectEntry> + Clone {
+        let protected = self.answer_in_flight();
+        self.entries
+            .iter()
+            .filter(move |item| !protected || !self.handoff.contains(&item.id))
+    }
+
     fn pending_for(&self, scope: QueueScope) -> usize {
-        if scope == QueueScope::Codex {
+        if scope == QueueScope::Codex && self.answer_request.is_none() {
             self.entries.len()
         } else {
-            self.entries
-                .iter()
-                .filter(|item| scope.includes(item))
-                .count()
+            self.pending().filter(|item| scope.includes(item)).count()
         }
     }
 
@@ -272,7 +283,7 @@ impl Entry {
         let entries = std::mem::take(&mut self.entries);
         let delivery = self.track(entries);
         if delivery.has_numbered_feishu() {
-            self.hook_channels.clone_from(&self.receipt_channels);
+            self.batch_channels.clone_from(&self.receipt_channels);
         }
         delivery
     }
@@ -286,7 +297,7 @@ impl Entry {
             QueueScope::Ordinary
         };
         self.hook = Arc::downgrade(&batch.entries);
-        self.hook_channels.clear();
+        self.batch_channels.clear();
         self.handoff.clear();
         batch
     }
@@ -341,26 +352,35 @@ impl Entry {
 
     fn discard(&mut self, scope: QueueScope, keep_replies: bool) -> bool {
         let before = self.entries.len();
-        self.entries
-            .retain(|item| !scope.includes(item) || (keep_replies && item.reply.is_some()));
+        let protected = self.answer_in_flight();
+        let mut mixed = false;
+        self.entries.retain(|item| {
+            if protected && self.handoff.contains(&item.id) {
+                mixed |= item.feishu_owner.is_none();
+                return true;
+            }
+            !scope.includes(item) || (keep_replies && item.reply.is_some())
+        });
         let numbered = self.entries.iter().any(|item| item.feishu_owner.is_some());
-        self.receipt_channels
-            .retain(|channel| numbered && channel == "feishu");
+        self.receipt_channels.retain(|channel| {
+            (numbered && channel == "feishu") || (mixed && self.batch_channels.contains(channel))
+        });
         before != self.entries.len()
     }
 
     fn finish_session(&mut self, scope: QueueScope) -> bool {
-        let mut had = self.discard(scope, false);
+        let mut had = false;
         // The batch may already be outside the queue, including an idle
         // submission that could still restore its input after a failed write.
         if scope == QueueScope::Codex || self.writing_scope == QueueScope::Ordinary {
             had |= self.writing.strong_count() != 0;
             self.writing = Weak::new();
             self.hook = Weak::new();
-            self.hook_channels.clear();
+            self.batch_channels.clear();
             self.handoff.clear();
             self.answer_request = None;
         }
+        had |= self.discard(scope, false);
         for w in self
             .waiters
             .extract_if(.., |w| scope == QueueScope::Codex || w.turn.is_none())
@@ -679,7 +699,7 @@ impl InterjectStore {
             let mut spent_recovery = false;
             let mut items = Vec::new();
             let mut channels = if hook.is_some() {
-                entry.hook_channels.clone()
+                entry.batch_channels.clone()
             } else {
                 Vec::new()
             };
@@ -1053,7 +1073,7 @@ impl InterjectStore {
                 ack = Some(received);
             }
         }
-        Ok((e.entries.len(), ack))
+        Ok((e.pending_for(QueueScope::Codex), ack))
     }
 
     #[cfg(target_os = "macos")]
@@ -1118,7 +1138,7 @@ impl InterjectStore {
         let delivery = e.take_delivery();
         // Idle submission has its own durable removal and no recovery attempt.
         e.hook = Weak::new();
-        e.hook_channels.clear();
+        e.batch_channels.clear();
         let receipts = std::mem::take(&mut e.receipt_channels);
         let snapshot = Self::snapshot_for_disk(&map);
         drop(map);
@@ -1254,8 +1274,7 @@ impl InterjectStore {
             return (0, String::new());
         };
         let visible = entry
-            .entries
-            .iter()
+            .pending()
             .filter(|item| scope.includes(item) && (!composer || item.reply.is_none()));
         (visible.clone().count(), join_text(visible))
     }
@@ -1288,8 +1307,7 @@ impl InterjectStore {
         map.get(session_id)
             .map(|entry| {
                 entry
-                    .entries
-                    .iter()
+                    .pending()
                     .filter(|item| includes(item))
                     .flat_map(|item| item.attachments.clone())
                     .collect()
@@ -1332,6 +1350,9 @@ impl InterjectStore {
         if !snapshot.entries.is_empty() {
             entry.writing = owner;
             entry.writing_scope = scope;
+            if !snapshot.numbered_ids.is_empty() {
+                entry.batch_channels.clone_from(&entry.receipt_channels);
+            }
             entry.handoff.clear();
             entry.answer_request = None;
         }
@@ -1405,7 +1426,7 @@ impl InterjectStore {
     pub fn pending_sessions(&self) -> Vec<String> {
         let map = self.inner.lock().unwrap();
         map.iter()
-            .filter(|(_, e)| !e.entries.is_empty())
+            .filter(|(_, e)| e.pending().next().is_some())
             .map(|(k, _)| k.clone())
             .collect()
     }
@@ -1550,7 +1571,7 @@ impl InterjectStore {
         }
         entry.writing = Weak::new();
         entry.hook = Weak::new();
-        entry.hook_channels.clear();
+        entry.batch_channels.clear();
         entry.handoff.clear();
         let mut restored = Arc::unwrap_or_clone(delivery.entries);
         restored.append(&mut entry.entries);
@@ -2045,6 +2066,68 @@ mod tests {
         assert!(settled.checkpointed_requests().is_empty());
         assert_eq!(settled.snapshot("s"), entries[2..]);
         assert_eq!(InterjectStore::load_from(&path).snapshot("s"), entries[2..]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_checkpointed_answer_is_no_longer_editable_until_abandoned() {
+        let dir = tempfile::tempdir().unwrap();
+        let queue = InterjectStore::at(dir.path().join("queue.json"));
+        let guard = Arc::new(());
+        let owner = Arc::downgrade(&guard);
+        let scope = QueueScope::Codex;
+        let file = attachment("/tmp/example.txt");
+        queue.append_feishu("s", "first", "owner");
+        queue.append("s", "second", vec![file.clone()], Some("slack"));
+        let batch = queue.snapshot_for_answer("s", owner.clone());
+        let ids: Vec<_> = batch.iter().map(|(id, _)| id.clone()).collect();
+        assert!(queue.checkpoint_answer("s", &owner, &ids, "request"));
+        assert!(!queue.clear_for("s", scope));
+        assert!(!queue.clear_for("s", QueueScope::Ordinary));
+        assert_eq!(queue.snapshot("s"), batch);
+        assert!(queue.pending_sessions().is_empty());
+        assert_eq!(queue.pending_for("s", scope), 0);
+        assert_eq!(queue.view("s", scope, true), (0, String::new()));
+        assert!(queue.queued_attachments("s").is_empty());
+        assert!(queue.clear_handoff("s", &owner));
+        assert_eq!(queue.view("s", scope, true), (2, "first\n\nsecond".into()));
+        assert_eq!(queue.attachments("s"), [file]);
+        assert!(queue.clear_for("s", scope));
+        assert!(!queue.checkpoint_answer("s", &owner, &ids, "request"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn editing_later_input_keeps_the_answer_and_its_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = InterjectStore::at(path.clone());
+        let guard = Arc::new(());
+        let owner = Arc::downgrade(&guard);
+        let scope = QueueScope::Codex;
+        queue.append_feishu("s", "first", "owner");
+        queue.append("s", "second", vec![], Some("slack"));
+        let batch = queue.snapshot_for_answer("s", owner.clone());
+        let ids: Vec<_> = batch.iter().map(|(id, _)| id.clone()).collect();
+        queue.append("s", "later", vec![], Some("telegram"));
+        assert!(queue.checkpoint_answer("s", &owner, &ids, "request"));
+        assert_eq!(queue.view("s", scope, false), (1, "later".into()));
+        queue.submit_for("s", scope, "edited", vec![]);
+        assert_eq!(queue.view("s", scope, true), (1, "edited".into()));
+        assert_eq!(queue.append_feishu("s", "last", "other").0, 2);
+        assert!(queue.clear_for("s", scope));
+        assert!(!queue.clear_for("s", scope));
+        assert_eq!(queue.snapshot("s"), batch);
+        queue.persist();
+        let on_disk = InterjectStore::load_from(&path);
+        assert_eq!(
+            on_disk.checkpointed_requests(),
+            HashSet::from(["request".into()])
+        );
+        let read = queue.remove_delivered("s", scope, &ids).unwrap();
+        assert_eq!(read.channels, ["feishu", "slack"]);
+        assert_eq!(read.feishu_owners, HashSet::from(["owner".into()]));
+        assert!(queue.remove_delivered("s", scope, &ids).is_none());
     }
 
     #[cfg(target_os = "macos")]
