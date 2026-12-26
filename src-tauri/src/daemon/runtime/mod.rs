@@ -3808,6 +3808,32 @@ fn marks_session_working(auto: bool, from_mcp: bool, native_request_id: Option<&
         && !todo_questions::is_card(native_request_id)
 }
 
+enum AskReport {
+    New,
+    Restored,
+    ProcessResolved,
+}
+
+/// A saved question and its later PID lookup refer to the original work.
+/// Neither may supersede a newer Codex check or revive an ended registration.
+fn record_ask_activity(
+    agents: &AgentRegistry,
+    kind: AgentKind,
+    session: &str,
+    pid: Option<u32>,
+    cwd: Option<String>,
+    register_working: bool,
+    report: AskReport,
+) -> bool {
+    let repeated =
+        cfg!(target_os = "macos") && kind == AgentKind::Codex && !matches!(report, AskReport::New);
+    if register_working && !repeated {
+        agents.upsert_working(kind, session, pid, cwd)
+    } else {
+        agents.touch_activity(kind, session, pid)
+    }
+}
+
 /// An Antigravity process's environment only names a conversation. The name becomes the caller's
 /// session when a lifecycle hook has registered that conversation and it has not ended; any other
 /// value is dropped and the call keeps its family alone, as it did before the hooks existed.
@@ -4305,13 +4331,20 @@ async fn handle_submit_recoverable(
         }
         // 有 session_id（shell 工具子进程能从 env 拿到）：按 session 刷新。
         (Some(kind), Some(sid), pid) => {
-            // MCP 工具调用不单独创建 lifecycle session；可信的每调用绑定仅用于
-            // 刷新已由 lifecycle hook 追踪的 session。
-            if register_working {
-                state.agents.upsert_working(kind, &sid, pid, cwd.clone())
+            let report = if recovery.as_ref().is_some_and(|context| context.restoring) {
+                AskReport::Restored
             } else {
-                state.agents.touch_activity(kind, &sid, pid)
-            }
+                AskReport::New
+            };
+            record_ask_activity(
+                &state.agents,
+                kind,
+                &sid,
+                pid,
+                cwd.clone(),
+                register_working,
+                report,
+            )
         }
         // 无 session_id 但有 pid（旧 CLI 的 MCP 路径仍可能带 pid）：按 pid 刷新（只更新、绝不新建）。
         (Some(kind), None, Some(pid)) => state.agents.touch_activity_by_pid(kind, pid),
@@ -5658,13 +5691,15 @@ fn spawn_agent_resolve(
         // 注册表活动：env 有会话 → 按 session 刷新并补 pid；否则（MCP）按 pid 刷新（只更新、绝不新建）。
         let changed = match (kind_env, &sid_env) {
             _ if entry.held => false,
-            (Some(k), Some(sid)) => {
-                if register_working {
-                    state.agents.upsert_working(k, sid, Some(pid), cwd.clone())
-                } else {
-                    state.agents.touch_activity(k, sid, Some(pid))
-                }
-            }
+            (Some(k), Some(sid)) => record_ask_activity(
+                &state.agents,
+                k,
+                sid,
+                Some(pid),
+                cwd,
+                register_working,
+                AskReport::ProcessResolved,
+            ),
             _ => state.agents.touch_activity_by_pid(kind, pid),
         };
         if changed {
@@ -8527,6 +8562,44 @@ mod tests {
         assert!(!development_popup_enabled(&no_popup, Some(&info), true));
         info.delivery = Delivery::Remote;
         assert!(!development_popup_enabled(&config, Some(&info), true));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn restoring_an_ask_or_resolving_its_pid_cannot_overrule_a_later_codex_check() {
+        use super::{record_ask_activity, AskReport};
+        use crate::agents::{codex_cli::ThreadState, registry::AgentRegistry};
+
+        for status in [
+            ThreadState::Unverified,
+            ThreadState::Idle,
+            ThreadState::Unloaded,
+        ] {
+            let agents = AgentRegistry::new();
+            let sid = "shared-cli";
+            let report = |event, pid| {
+                record_ask_activity(
+                    &agents,
+                    AgentKind::Codex,
+                    sid,
+                    pid,
+                    None,
+                    marks_session_working(true, false, None),
+                    event,
+                )
+            };
+            assert!(!report(AskReport::Restored, None));
+            assert!(report(AskReport::New, None));
+            let check = agents.begin_codex_check(sid).unwrap();
+            let prior = (status == ThreadState::Idle).then_some("previous");
+            assert!(agents.record_codex_check(sid, check, status, prior));
+            assert!(report(AskReport::Restored, None));
+            assert_eq!(agents.with_codex_work(sid, || ()), Err(status));
+            assert!(report(AskReport::ProcessResolved, Some(std::process::id())));
+            assert_eq!(agents.with_codex_work(sid, || ()), Err(status));
+            assert!(report(AskReport::New, None));
+            assert!(agents.with_codex_work(sid, || ()).is_ok());
+        }
     }
 
     #[test]

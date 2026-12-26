@@ -277,10 +277,16 @@ struct Inner {
 
 impl Inner {
     #[cfg(target_os = "macos")]
-    fn clear_codex_check(&mut self, sid: &str) -> bool {
-        self.codex_checks
-            .remove(sid)
-            .is_some_and(|c| c.blocks_work())
+    fn begin_codex_work(&mut self, sid: &str) -> bool {
+        let Some(checks) = self.codex_checks.remove(sid) else {
+            return false;
+        };
+        // A fresh report after observed idle supersedes the earlier turn even
+        // when history failed. Retire it before binding the new tool or ID.
+        if checks.idle_check.is_some() {
+            self.retire_codex_work(sid);
+        }
+        checks.blocks_work()
     }
 
     #[cfg(target_os = "macos")]
@@ -314,7 +320,7 @@ impl Inner {
         }
     }
 
-    /// A newer turn in history supersedes both a waiting poll and any older
+    /// New work supersedes both a waiting poll and any older
     /// identity left on the working record, even if that turn never polled.
     #[cfg(target_os = "macos")]
     fn retire_codex_work(&mut self, sid: &str) {
@@ -1177,6 +1183,13 @@ impl AgentRegistry {
                 Some(id) => inner.active_turn(kind, session_id) == Some(id),
                 None => event == LifecycleEvent::Activity && report.tool_finished,
             });
+        #[cfg(target_os = "macos")]
+        if kind == AgentKind::Codex
+            && matches!(event, LifecycleEvent::TurnStart | LifecycleEvent::Activity)
+            && !same_turn_report
+        {
+            changed |= inner.begin_codex_work(session_id);
+        }
         if let Some(observation) = observation {
             let effective_turn_id = effective_turn_id(kind, event, observation);
             // Bind the first real tool even when a missing end left a closed ID.
@@ -1263,13 +1276,6 @@ impl AgentRegistry {
                 }
                 record.active_turn_id = None;
             }
-        }
-        #[cfg(target_os = "macos")]
-        if kind == AgentKind::Codex
-            && matches!(event, LifecycleEvent::TurnStart | LifecycleEvent::Activity)
-            && !same_turn_report
-        {
-            changed |= inner.clear_codex_check(session_id);
         }
         #[cfg(target_os = "macos")]
         if kind == AgentKind::Codex {
@@ -1590,7 +1596,7 @@ impl AgentRegistry {
         let now = now_secs();
         let mut inner = self.inner.lock().unwrap();
         #[cfg(target_os = "macos")]
-        let resumed = kind == AgentKind::Codex && inner.clear_codex_check(session_id);
+        let resumed = kind == AgentKind::Codex && inner.begin_codex_work(session_id);
         #[cfg(not(target_os = "macos"))]
         let resumed = false;
         let existing = inner
@@ -2758,7 +2764,7 @@ impl AgentRegistry {
         // Another poll on the same turn must leave newer checks intact.
         let cleared = current.is_none()
             && (turn_id.is_some() || !inner.codex_polls.contains_key(sid))
-            && inner.clear_codex_check(sid);
+            && inner.begin_codex_work(sid);
         let polls = inner.codex_polls.entry(sid.to_owned()).or_default();
         polls.guard_cleared |= cleared;
         if turn_id.is_some() {
@@ -4018,6 +4024,133 @@ mod tests {
             assert_eq!(delivery.text, "one\n\ntwo");
             drop(delivery);
             assert!(matches!(poll("new"), Some(PollOutcome::None)));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_new_ask_after_idle_retires_the_old_turn_before_queueing() {
+        use crate::agents::interject::{InterjectStore, PollOutcome, WaitOutcome};
+
+        for held in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("agents.json");
+            let r = load_legacy_codex_work(&file);
+            let sid = "stale";
+            let queue = InterjectStore::load_from(&dir.path().join("queue.json"));
+            let poll = |id| {
+                r.with_codex_poll(sid, &observed(id, None), |turn, _| {
+                    queue.poll_for_turn(sid, turn)
+                })
+            };
+            let old = held.then(|| {
+                queue.composer_opened(sid);
+                let Some(PollOutcome::Hold(rx)) = poll("prior") else {
+                    panic!("the original tool should wait for input");
+                };
+                rx
+            });
+            let check = r.begin_codex_check(sid).unwrap();
+            assert!(r.record_codex_check(sid, check, ThreadState::Unverified, None));
+            assert!(r.upsert_working(AgentKind::Codex, sid, None, None));
+            assert!(!r.record_codex_check(sid, check, ThreadState::Working, Some("prior")));
+            let (_, written) = r
+                .with_codex_work(sid, || queue.append_feishu(sid, "pending", "owner"))
+                .unwrap();
+            assert!(written.is_none());
+            if let Some(mut rx) = old {
+                assert!(matches!(rx.try_recv(), Ok(WaitOutcome::Release)));
+                queue.composer_closed(sid);
+            }
+            assert!(poll("prior").is_none());
+            let Some(PollOutcome::Message { delivery, .. }) = poll("new") else {
+                panic!("the new turn must receive the queued input");
+            };
+            assert_eq!(delivery.text, "pending");
+            r.persist();
+            let restored = AgentRegistry::load_file(&file, &[]);
+            assert!(restored
+                .with_codex_poll(sid, &observed("prior", None), |_, _| ())
+                .is_none());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_named_tool_replaces_an_anonymous_waiter_only_after_idle() {
+        use crate::agents::interject::{InterjectStore, PollOutcome, WaitOutcome};
+
+        for idle in [true, false] {
+            let r = reg();
+            let sid = "anonymous-waiter";
+            let dir = tempfile::tempdir().unwrap();
+            let queue = InterjectStore::load_from(&dir.path().join("queue.json"));
+            assert!(r.upsert_working(AgentKind::Codex, sid, None, None));
+            queue.composer_opened(sid);
+            let hold = |report: &Observation| {
+                r.with_codex_poll(sid, report, |turn, _| {
+                    let PollOutcome::Hold(rx) = queue.poll_for_turn(sid, turn.clone()) else {
+                        panic!("the tool should wait for input");
+                    };
+                    (turn, rx)
+                })
+                .unwrap()
+            };
+            let (prior, mut first) = hold(&Observation::default());
+            if idle {
+                let check = r.begin_codex_check(sid).unwrap();
+                assert!(r.record_codex_check(sid, check, ThreadState::Unverified, None));
+            }
+            let (current, mut second) = hold(&observed("named", None));
+            assert_eq!(prior.ptr_eq(&current), !idle);
+            let (_, written) = r
+                .with_codex_work(sid, || queue.append_feishu(sid, "pending", "owner"))
+                .unwrap();
+            assert!(written.is_some());
+            let (recipient, other) = if idle {
+                (&mut second, &mut first)
+            } else {
+                (&mut first, &mut second)
+            };
+            assert!(matches!(other.try_recv(), Ok(WaitOutcome::Release)));
+            assert!(matches!(
+                recipient.try_recv(),
+                Ok(WaitOutcome::Feishu { .. })
+            ));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_evidence_retires_only_the_turn_before_a_new_lifecycle_report() {
+        for event in [LifecycleEvent::Activity, LifecycleEvent::TurnStart] {
+            let r = reg();
+            let sid = "new-lifecycle-work";
+            let apply = |event, report: &Observation| {
+                r.apply_observed(AgentKind::Codex, event, sid, None, None, 100, Some(report))
+            };
+            let prior = observed("prior", None);
+            assert!(apply(LifecycleEvent::TurnStart, &prior).accepted);
+            let check = r.begin_codex_check(sid).unwrap();
+            assert!(r.record_codex_check(sid, check, ThreadState::Unverified, None));
+            apply(LifecycleEvent::Activity, &prior);
+            assert!(r.with_codex_work(sid, || ()).is_err());
+            let current = observed("current", None);
+            let anonymous = Observation {
+                tool_started: true,
+                ..Default::default()
+            };
+            let report = if event == LifecycleEvent::Activity {
+                &anonymous
+            } else {
+                &current
+            };
+            assert!(apply(event, report).accepted);
+            assert!(r.with_codex_work(sid, || ()).is_ok());
+            assert!(r.with_codex_poll(sid, &prior, |_, _| ()).is_none());
+            assert!(r.with_codex_poll(sid, &current, |_, _| ()).is_some());
+            assert!(apply(LifecycleEvent::TurnEnd, &current).accepted);
+            assert!(r.with_codex_poll(sid, &prior, |_, _| ()).is_none());
         }
     }
 
