@@ -168,6 +168,7 @@ impl InterjectDelivery {
 pub(crate) struct ReadReceipts {
     pub channels: Vec<String>,
     pub feishu_owners: HashSet<String>,
+    pub unscoped_feishu: bool,
 }
 
 impl ReadReceipts {
@@ -175,12 +176,17 @@ impl ReadReceipts {
         channels: Vec<String>,
         entries: impl Iterator<Item = &'a InterjectEntry>,
     ) -> Self {
-        Self {
+        let mut receipts = Self {
             channels,
-            feishu_owners: entries
-                .filter_map(|entry| entry.feishu_owner.clone())
-                .collect(),
+            ..Self::default()
+        };
+        for entry in entries {
+            receipts.unscoped_feishu |= entry.unscoped_feishu;
+            if let Some(owner) = &entry.feishu_owner {
+                receipts.feishu_owners.insert(owner.clone());
+            }
         }
+        receipts
     }
 }
 

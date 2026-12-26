@@ -1244,6 +1244,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rebound_sender_gets_a_read_only_for_their_unnumbered_feishu_input() {
+        for extra in [None, Some("slack"), Some("feishu")] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = test_state(dir.path());
+            let config = configured(&state);
+            let sid = "working";
+            state
+                .agents
+                .upsert_working(AgentKind::Codex, sid, None, None);
+            state
+                .interject
+                .append_feishu(sid, "numbered", &feishu_queue_owner(&config));
+            state.config.lock().unwrap().channels.feishu.open_id = "other".into();
+            if let Some(channel) = extra {
+                deliver_msg(&state, channel, sid, "unnumbered", Lang::En).unwrap();
+            }
+            let PollOutcome::Message {
+                delivery,
+                receipt_channels,
+            } = state.interject.poll_codex(sid)
+            else {
+                panic!("the hook must receive the queued batch")
+            };
+            let sent = std::sync::Mutex::new(Vec::new());
+            read_receipts(
+                &state,
+                sid,
+                delivery.read_receipts(receipt_channels),
+                Vec::new(),
+                async |channel: &str, to: &AppConfig, _: &str| {
+                    assert_eq!(to.channels.feishu.open_id, "other");
+                    sent.lock().unwrap().push(channel.to_owned());
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(sent.into_inner().unwrap(), extra.as_slice());
+        }
+    }
+
+    #[tokio::test]
     async fn an_answer_sends_one_read_only_to_a_current_sender_in_the_batch() {
         let mixed = &["first", "second", "second"][..];
         for (owners, app, sender, enabled, notify) in [
