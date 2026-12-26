@@ -171,6 +171,9 @@ struct Persisted {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct CodexGuard {
     blocked: bool,
+    // Earlier files also blocked ambiguous owners and failed writes without seeing idle.
+    #[serde(default, rename = "idleObserved")]
+    idle_observed: bool,
     closed: VecDeque<String>,
 }
 
@@ -217,6 +220,8 @@ impl RetiredCodexCli {
 struct CodexChecks {
     first: u64,
     latest: Option<(u64, ThreadState)>,
+    // Only a matching idle observation awaiting history, never a generic veto.
+    idle_check: Option<u64>,
 }
 
 #[cfg(target_os = "macos")]
@@ -284,16 +289,19 @@ impl Inner {
             return None;
         }
         let sid = &record.session_id;
-        let blocked = self
-            .codex_checks
-            .get(sid)
-            .is_some_and(CodexChecks::blocks_work);
+        let checks = self.codex_checks.get(sid);
+        let blocked = checks.is_some_and(CodexChecks::blocks_work);
+        let idle_observed = checks.is_some_and(|c| c.idle_check.is_some());
         let closed = self
             .closed_codex_turns
             .get(sid)
             .cloned()
             .unwrap_or_default();
-        (blocked || !closed.is_empty()).then_some(CodexGuard { blocked, closed })
+        (blocked || !closed.is_empty()).then_some(CodexGuard {
+            blocked,
+            idle_observed,
+            closed,
+        })
     }
 
     #[cfg(target_os = "macos")]
@@ -306,6 +314,19 @@ impl Inner {
         }
     }
 
+    /// A newer turn in history supersedes both a waiting poll and any older
+    /// identity left on the working record, even if that turn never polled.
+    #[cfg(target_os = "macos")]
+    fn retire_codex_work(&mut self, sid: &str) {
+        self.end_codex_polls(sid);
+        if let Some(previous) = self.active_turn(AgentKind::Codex, sid).map(str::to_owned) {
+            remember_closed_turn(
+                self.closed_codex_turns.entry(sid.to_owned()).or_default(),
+                &previous,
+            );
+        }
+    }
+
     /// A history read can identify a new turn before either lifecycle hook arrives.
     /// Replace only the poll identity, leaving the shared session record unchanged.
     #[cfg(target_os = "macos")]
@@ -313,14 +334,7 @@ impl Inner {
         if self.active_turn(AgentKind::Codex, sid) == Some(id) {
             return;
         }
-        self.end_codex_polls(sid);
-        // A turn with no tool poll may still be named on the working record.
-        if let Some(previous) = self.active_turn(AgentKind::Codex, sid).map(str::to_owned) {
-            remember_closed_turn(
-                self.closed_codex_turns.entry(sid.to_owned()).or_default(),
-                &previous,
-            );
-        }
+        self.retire_codex_work(sid);
         self.codex_polls.entry(sid.to_owned()).or_default().turn_id = Some(id.to_owned());
     }
 
@@ -744,6 +758,7 @@ impl AgentRegistry {
                     CodexChecks {
                         first: 0,
                         latest: Some((0, ThreadState::Unverified)),
+                        idle_check: guard.idle_observed.then_some(0),
                     },
                 );
             }
@@ -2622,6 +2637,7 @@ impl AgentRegistry {
             .or_insert(CodexChecks {
                 first: check,
                 latest: None,
+                idle_check: None,
             });
         Some(check)
     }
@@ -2658,19 +2674,27 @@ impl AgentRegistry {
                 return current == state;
             }
         }
-        checks.latest = Some((check, state));
-        if matches!(state, ThreadState::Idle | ThreadState::Unloaded) {
-            inner.end_codex_polls(sid);
+        let after_idle = checks.idle_check.is_some_and(|idle| idle < check);
+        match state {
+            ThreadState::Unverified => checks.idle_check = Some(check),
+            ThreadState::Working | ThreadState::Idle => checks.idle_check = None,
+            _ => {}
         }
-        if let Some(id) = turn_id {
-            match state {
-                ThreadState::Working => inner.observe_running_codex_turn(sid, id),
-                ThreadState::Idle => remember_closed_turn(
+        checks.latest = Some((check, state));
+        match (state, turn_id) {
+            (ThreadState::Working, Some(id)) => inner.observe_running_codex_turn(sid, id),
+            // A later active reply without history starts new work after idle.
+            // The same check's history can instead confirm the existing tool.
+            (ThreadState::Working, None) if after_idle => inner.retire_codex_work(sid),
+            (ThreadState::Idle, Some(id)) => {
+                inner.retire_codex_work(sid);
+                remember_closed_turn(
                     inner.closed_codex_turns.entry(sid.to_owned()).or_default(),
                     id,
-                ),
-                _ => {}
+                );
             }
+            (ThreadState::Idle | ThreadState::Unloaded, _) => inner.end_codex_polls(sid),
+            _ => {}
         }
         // A daemon can exit before its next lifecycle save. Commit the observation
         // before returning to the caller, without keeping the registry locked for I/O.
@@ -3600,6 +3624,7 @@ mod tests {
             ThreadState::Unverified,
             ThreadState::Idle,
             ThreadState::Unloaded,
+            ThreadState::Ambiguous,
         ] {
             let r = load_legacy_codex_work(&file);
             let sid = "stale";
@@ -3618,9 +3643,22 @@ mod tests {
             assert!(restored.record_codex_check(sid, fresh, ThreadState::Working, None));
             assert!(restored.with_codex_work(sid, || ()).is_ok());
             drop(restored);
-            assert!(AgentRegistry::load_file(&file, &[])
-                .with_codex_work(sid, || ())
-                .is_ok());
+            let next = AgentRegistry::load_file(&file, &[]);
+            assert!(next.with_codex_work(sid, || ()).is_ok());
+            // A queue veto alone does not prove that the old turn finished.
+            let saw_idle = matches!(state, ThreadState::Unverified | ThreadState::Idle);
+            assert_eq!(
+                next.with_codex_poll(sid, &observed("prior", None), |_, _| ())
+                    .is_none(),
+                saw_idle,
+                "{state:?}"
+            );
+            assert_eq!(
+                next.with_codex_poll(sid, &observed("new", None), |_, _| ())
+                    .is_some(),
+                saw_idle,
+                "{state:?}"
+            );
         }
     }
 
@@ -3778,6 +3816,42 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn a_later_finished_turn_retires_the_recorded_turn_even_without_a_poll() {
+        for held in [true, false] {
+            let directory = tempfile::tempdir().unwrap();
+            let file = directory.path().join("agents.json");
+            let r = load_legacy_codex_work(&file);
+            let sid = "stale";
+            let waiting = held.then(|| {
+                r.with_codex_poll(sid, &observed("prior", None), |turn, _| turn)
+                    .unwrap()
+            });
+            let check = r.begin_codex_check(sid).unwrap();
+            assert!(r.record_codex_check(sid, check, ThreadState::Unverified, None));
+            assert!(r
+                .with_codex_poll(sid, &observed("next", None), |_, _| ())
+                .is_none());
+            assert!(r.record_codex_check(sid, check, ThreadState::Idle, Some("intervening")));
+            if let Some(waiting) = waiting {
+                assert_eq!(waiting.strong_count(), 0);
+            }
+            drop(r);
+            let restored = AgentRegistry::load_file(&file, &[]);
+            let check = restored.begin_codex_check(sid).unwrap();
+            assert!(restored.record_codex_check(sid, check, ThreadState::Working, None));
+            let mut queued = restored.with_codex_work(sid, || Some("pending")).unwrap();
+            let mut poll =
+                |id| restored.with_codex_poll(sid, &observed(id, None), |_, _| queued.take());
+            assert_eq!(
+                (poll("prior"), poll("intervening"), poll("next")),
+                (None, None, Some(Some("pending"))),
+                "held={held}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn another_agent_with_the_same_id_cannot_hide_a_retired_cli_number() {
         let r = reg();
         let sid = "shared-id";
@@ -3885,7 +3959,7 @@ mod tests {
     fn intervening_work_retires_the_old_hook_even_if_both_turn_events_are_missing() {
         use crate::agents::interject::{InterjectStore, PollOutcome, WaitOutcome};
 
-        for held in [true, false] {
+        for (held, identified) in [(true, true), (false, true), (true, false), (false, false)] {
             let r = reg();
             let sid = "intervening-turn";
             let dir = tempfile::tempdir().unwrap();
@@ -3917,7 +3991,13 @@ mod tests {
             let check = r.begin_codex_check(sid).unwrap();
             assert!(r.record_codex_check(sid, check, ThreadState::Unverified, None));
             assert!(r.with_codex_work(sid, || ()).is_err());
-            assert!(r.record_codex_check(sid, check, ThreadState::Working, Some("new")));
+            if identified {
+                assert!(r.record_codex_check(sid, check, ThreadState::Working, Some("new")));
+            } else {
+                // The first history read failed. A later active reply carries no turn ID.
+                let next = r.begin_codex_check(sid).unwrap();
+                assert!(r.record_codex_check(sid, next, ThreadState::Working, None));
+            }
             for body in ["one", "two"] {
                 let (_, written) = r
                     .with_codex_work(sid, || queue.append_feishu(sid, body, "owner"))
@@ -3929,7 +4009,9 @@ mod tests {
                 queue.composer_closed(sid);
             }
             assert!(poll("old").is_none());
-            assert!(poll("unrelated").is_none());
+            if identified {
+                assert!(poll("unrelated").is_none());
+            }
             let Some(PollOutcome::Message { delivery, .. }) = poll("new") else {
                 panic!("only the new turn may read the batch");
             };

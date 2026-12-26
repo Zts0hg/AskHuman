@@ -329,16 +329,28 @@ pub(super) async fn send_agent_picker(
         PickerKind::Yolo => crate::select::SelectAction::Yolo,
     };
     let view = crate::select::build_view(title, options, action, lang);
-    let session_ids: Vec<String> = view.options.iter().map(|o| o.id.clone()).collect();
+    // Different agents can share a session ID. The displayed number identifies
+    // exactly one registration for the lifetime of this in-memory status card.
+    let numbered_status =
+        cfg!(target_os = "macos") && channel_id == "feishu" && kind == PickerKind::Status;
+    let targets = if numbered_status {
+        let Some(numbers) = view
+            .options
+            .iter()
+            .map(|o| o.seq.map(|seq| seq.to_string()))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return false;
+        };
+        numbers
+    } else {
+        view.options.iter().map(|o| o.id.clone()).collect()
+    };
     let Some(mid) = send_select_card(channel_id, config, &view).await else {
         return false;
     };
     // A page without a routable message ID needs the same text fallback as a failed card.
-    if cfg!(target_os = "macos")
-        && channel_id == "feishu"
-        && kind == PickerKind::Status
-        && mid.trim().is_empty()
-    {
+    if numbered_status && mid.trim().is_empty() {
         return false;
     }
     register_picker(
@@ -348,7 +360,7 @@ pub(super) async fn send_agent_picker(
             message_id: mid,
             kind,
             title: view.title.clone(),
-            options: session_ids,
+            options: targets,
             payload,
             created_at: now_secs(),
             posted_ms: now_ms(),
@@ -441,19 +453,24 @@ fn task_input_source_label(picker: &PickerEntry, selected_id: &str, lang: Lang) 
         .unwrap_or_else(|| selected_id.to_string())
 }
 
-/// `/status` 详情（按 session_id 定位，避免 seq 漂移）。找不到 → notFound 提示。
-pub(super) fn status_detail_by_session(
+/// Resolve the selected row against a fresh snapshot. Never fall back to another
+/// agent with the same session ID after a numbered registration disappears.
+pub(super) fn status_detail_by_option(
     snapshot: &serde_json::Value,
-    session_id: &str,
+    target: &str,
     channel_id: &str,
     lang: Lang,
 ) -> String {
     let prefix = crate::autochannel::cmd_prefix(channel_id);
-    let seq = snapshot.as_array().and_then(|l| {
-        l.iter()
-            .find(|r| r.get("sessionId").and_then(|v| v.as_str()) == Some(session_id))
-            .and_then(|r| r.get("seq").and_then(|v| v.as_u64()))
-    });
+    let seq = if cfg!(target_os = "macos") && channel_id == "feishu" {
+        target.parse::<u64>().ok()
+    } else {
+        snapshot.as_array().and_then(|rows| {
+            rows.iter()
+                .find(|r| r["sessionId"] == target)
+                .and_then(|r| r["seq"].as_u64())
+        })
+    };
     match seq {
         Some(id) => crate::autochannel::status_detail_text(snapshot, id, prefix, lang),
         None => crate::i18n::tr(lang, "autoChannel.statusDetailNotFound")
@@ -1153,7 +1170,7 @@ pub(super) async fn handle_select_card_action(
             let channel = channel_id.to_owned();
             finish_status_action(request, async move {
                 let snapshot = status_snapshot(&state, &channel).await;
-                let text = status_detail_by_session(&snapshot, &session_id, &channel, lang);
+                let text = status_detail_by_option(&snapshot, &session_id, &channel, lang);
                 let _ = reply_channel_text(&channel, &config, &text).await;
                 activate_channel_on_action(&state, &channel, &config, lang).await;
             })
@@ -1820,7 +1837,7 @@ pub(super) async fn handle_select_dd_action(state: &Arc<ServerState>, data: &ser
         PickerKind::Status => {
             // 单选卡不动：回纯文本详情（可继续点其它 agent）。
             let snapshot = state.agents.snapshot();
-            let text = status_detail_by_session(&snapshot, &session_id, "dingding", lang);
+            let text = status_detail_by_option(&snapshot, &session_id, "dingding", lang);
             let _ = reply_channel_text("dingding", &config, &text).await;
             // 卡片点『查看』＝在该渠道操作 → 设为活跃槽（补齐与 /status 文本命令的一致性）。
             activate_channel_on_action(state, "dingding", &config, lang).await;
@@ -2519,7 +2536,7 @@ pub(super) async fn dispatch_select_pick(
         }
         PickerKind::Status => {
             let snapshot = state.agents.snapshot();
-            let text = status_detail_by_session(&snapshot, &session_id, channel_id, lang);
+            let text = status_detail_by_option(&snapshot, &session_id, channel_id, lang);
             let _ = reply_channel_text(channel_id, config, &text).await;
             // 卡片点『查看』＝在该渠道操作 → 设为活跃槽（补齐与 /status 文本命令的一致性）。
             activate_channel_on_action(state, channel_id, config, lang).await;

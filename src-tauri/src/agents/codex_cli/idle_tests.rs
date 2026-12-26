@@ -144,6 +144,9 @@ fn fixture_with_pause(
                     cursor = result["nextCursor"].clone();
                 }
                 "thread/read" => {
+                    if result.is_null() {
+                        return;
+                    }
                     let expected = if pause.is_some() {
                         result["thread"]["id"].as_str().unwrap()
                     } else {
@@ -571,6 +574,22 @@ async fn idle_metadata_stops_working_fallback_before_history_arrives() {
     server.await.unwrap();
     assert_eq!(interim, Some(ThreadState::Unverified));
     assert_eq!(observed.get(), Some(ThreadState::Idle));
+}
+
+#[tokio::test]
+async fn a_failed_initial_read_neither_proves_idle_nor_replaces_a_work_check() {
+    for response in [
+        Value::Null,
+        json!({"error":{"code":-32603}}),
+        json!({"thread":{}}),
+    ] {
+        let steps = vec![loaded(), ("thread/read", response)];
+        let (home, server) = fixture(steps.clone());
+        let states = inspect_threads(&[home.path().to_owned()], &[SID.to_owned()]).await;
+        server.await.unwrap();
+        assert!(states.is_empty());
+        check(steps, SubmitOutcome::Unavailable).await;
+    }
 }
 
 #[tokio::test]

@@ -3849,10 +3849,43 @@ mod status_page_tests {
                     .find(|p| p.channel == "feishu" && p.message_id == mid)
                     .unwrap_or_else(|| panic!("missing callback for {mid}"));
                 assert_eq!(picker.kind, PickerKind::Status);
-                targets.push(&picker.options[index]);
+                targets.push(picker.options[index].parse::<u64>().unwrap());
             }
         }
-        assert_eq!(targets, expected.iter().map(|o| &o.id).collect::<Vec<_>>());
+        assert_eq!(
+            targets,
+            expected.iter().map(|o| o.seq.unwrap()).collect::<Vec<_>>()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn feishu_status_buttons_distinguish_agents_with_the_same_session_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.select.pickers.lock().unwrap().clear();
+        let rows = json!([
+            {"kind":"claude","sessionId":"shared-test-id","seq":9,"state":"working"},
+            {"kind":"codex","sessionId":"shared-test-id","seq":4,"state":"idle"}
+        ]);
+        let mut messages = Vec::new();
+        send_to_fake_feishu(&state, &rows, &mut messages, None).await;
+        assert_status_buttons(&state, &messages, 1, &rows);
+        let targets = state.select.pickers.lock().unwrap()[0].options.clone();
+        let detail =
+            |snapshot, target: &str| status_detail_by_option(snapshot, target, "feishu", Lang::En);
+        assert!(detail(&rows, &targets[1]).starts_with("[4]"));
+        let reversed = json!([rows[1], rows[0]]);
+        assert!(detail(&reversed, &targets[0]).starts_with("[9]"));
+        let remaining = json!([rows[0]]);
+        assert_eq!(
+            detail(&remaining, &targets[1]),
+            crate::autochannel::status_detail_text(&remaining, 4, "/", Lang::En)
+        );
+        assert!(
+            status_detail_by_option(&remaining, "shared-test-id", "slack", Lang::En)
+                .starts_with("[9]")
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -4149,12 +4182,10 @@ mod status_page_tests {
         assert_eq!(pickers[0].message_id, "message-1");
         assert_eq!(
             pickers[0].options,
-            (1..=20)
-                .map(|i| format!("session-{}", i * 2))
-                .collect::<Vec<_>>()
+            (1..=20).map(|i| (i * 2).to_string()).collect::<Vec<_>>()
         );
         assert_eq!(pickers[1].message_id, "message-4");
-        assert_eq!(pickers[1].options, ["session-41"]);
+        assert_eq!(pickers[1].options, ["41"]);
         for (i, picker) in [(0, &pickers[0]), (3, &pickers[1])] {
             assert_eq!(picker.channel, "feishu");
             assert_eq!(picker.kind, PickerKind::Status);
