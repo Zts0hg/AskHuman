@@ -2913,12 +2913,12 @@ impl AgentRegistry {
     }
 
     fn snapshot_with<T>(&self, read: impl FnOnce(&Inner) -> T) -> (Value, T) {
-        // 标题按 TTL 重读原生名：改名、或 agent 稍后才生成的名字都会在下一次快照里出现；
-        // ended 记录的会话文件依然在盘上，同样处理。
+        // Refresh native titles after the TTL to pick up renames and late titles.
+        // Include ended sessions whose files are still on disk.
         self.refresh_titles(None);
         let mut inner = self.inner.lock().unwrap();
         for r in inner.active.iter_mut() {
-            // 惰性识别终端类型（活动记录、有 pid 时）；找不到记 "other"，避免每次快照重算。
+            // Detect the terminal once per active process. Cache misses as "other".
             if r.terminal.is_none() {
                 if let Some(pid) = r.pid {
                     r.terminal = Some(
