@@ -333,12 +333,23 @@ async fn dispatch_in(
         return Handled::Reply(receipt(SubmitOutcome::Rejected, lang), None);
     };
 
+    // Neither direct submission nor an append can prove order without
+    // the previous queue. Keep unrelated destinations on their usual path.
+    if !state.interject.recovery_available() {
+        let text = match lang {
+            Lang::Zh => "消息未发送。无法读取待送达队列，请检查本机队列并重启 AskHuman。",
+            Lang::En => "Message not sent. Check the unreadable local queue and restart AskHuman.",
+        };
+        return Handled::Reply(text.to_owned(), None);
+    }
+
     let working = || async {
         if !still_authorized() {
             return Handled::Silent;
         }
-        let (text, mut queued) = deliver_explicit_msg(state, "feishu", sid, body, lang, config)
-            .unwrap_or_else(|message| (message, None));
+        let (text, mut queued) =
+            deliver_explicit_msg(state, "feishu", (AgentKind::Codex, sid), body, lang, config)
+                .unwrap_or_else(|message| (message, None));
         // Waking a waiting tool does not prove its client accepted the message.
         if let Some(written) = queued.as_mut().and_then(|q| q.written.take()) {
             if written.await.is_ok() {
@@ -1099,7 +1110,7 @@ mod tests {
             let PollOutcome::Message {
                 delivery,
                 receipt_channels,
-            } = state.interject.poll(sid)
+            } = state.interject.poll_codex(sid)
             else {
                 panic!("retirement must preserve the pending message")
             };
@@ -1168,7 +1179,10 @@ mod tests {
                 .into_iter()
                 .map(|(id, _)| id)
                 .collect();
-            let batch = state.interject.remove_delivered(sid, &ids).unwrap();
+            let batch = state
+                .interject
+                .remove_delivered(sid, crate::agents::interject::QueueScope::Codex, &ids)
+                .unwrap();
             let sent = std::sync::Mutex::new(Vec::new());
             let (queued, pending) = tokio::sync::watch::channel(());
             let mut read = Box::pin(read_receipts(
@@ -1412,7 +1426,7 @@ mod tests {
         let result = deliver_explicit_msg(
             &state,
             "feishu",
-            sid,
+            (AgentKind::Codex, sid),
             "hello",
             Lang::En,
             &state.config_snapshot(),
@@ -2006,6 +2020,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn numbered_dispatch_keeps_the_selected_kind_when_another_agent_shares_the_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "shared";
+        state
+            .agents
+            .upsert_working(AgentKind::Claude, sid, None, None);
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        let snapshot = state.agents.snapshot();
+        let codex = snapshot
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == "codex")
+            .unwrap();
+        let number = codex["seq"].as_u64().unwrap();
+        let response = dispatch(
+            &state,
+            &config,
+            &event("selected"),
+            number,
+            "original",
+            Lang::En,
+            dir.path(),
+        )
+        .await;
+        assert!(matches!(response, Handled::Reply(_, Some(_))));
+        assert!(matches!(state.interject.poll(sid), PollOutcome::None));
+        assert!(matches!(state.interject.poll_codex(sid),
+            PollOutcome::Message { delivery, .. } if delivery.text == "original"));
+        assert_eq!(state.interject.pending_count(sid), 0);
+    }
+
+    #[tokio::test]
+    async fn unreadable_queue_refuses_numbered_input_before_contacting_codex() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interject.json");
+        std::fs::write(&path, b"{").unwrap();
+        let state = test_state(dir.path());
+        let config = configured(&state);
+        let sid = "test-cli";
+        state
+            .agents
+            .upsert_working(AgentKind::Codex, sid, None, None);
+        for id in ["working", "idle"] {
+            if id == "idle" {
+                assert!(state.agents.force_idle(sid));
+            }
+            let reply = dispatch_in(
+                &state,
+                &config,
+                &event(id),
+                1,
+                "later",
+                Lang::En,
+                (dir.path(), |_: &str| panic!("must refuse before discovery")),
+            )
+            .await;
+            assert!(matches!(reply, Handled::Reply(text, None)
+                if text.contains("not sent") && text.contains("queue")));
+        }
+        assert_eq!(state.interject.pending_count(sid), 0);
+        assert_eq!(std::fs::read(path).unwrap(), b"{");
+    }
+
+    #[tokio::test]
     async fn a_failed_working_queue_save_refuses_delivery_and_preserves_the_claim() {
         let dir = tempfile::tempdir().unwrap();
         let state = test_state(dir.path());
@@ -2068,7 +2151,7 @@ mod tests {
         let PollOutcome::Message {
             receipt_channels,
             delivery,
-        } = state.interject.poll(sid)
+        } = state.interject.poll_codex(sid)
         else {
             panic!("missing delivery")
         };
@@ -2097,7 +2180,11 @@ mod tests {
         assert_eq!(state.interject.pending_count(sid), 0);
         state.config.lock().unwrap().channels.feishu.enabled = true;
         state.interject.composer_opened(sid);
-        let PollOutcome::Hold(rx) = state.interject.poll(sid) else {
+        let turn_guard = std::sync::Arc::new(());
+        let PollOutcome::Hold(rx) = state
+            .interject
+            .poll_for_turn(sid, std::sync::Arc::downgrade(&turn_guard))
+        else {
             panic!("no hook waiting")
         };
         let hook = async {

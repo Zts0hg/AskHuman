@@ -43,7 +43,12 @@ pub(super) fn agents_snapshot_for_gui(state: &Arc<ServerState>) -> serde_json::V
                 if sid.is_empty() {
                     continue;
                 }
-                if pending.iter().any(|p| p == &sid) {
+                if pending.iter().any(|p| p == &sid)
+                    && state
+                        .interject
+                        .pending_for(&sid, QueueScope::for_name(rec["kind"].as_str()))
+                        > 0
+                {
                     if let Some(obj) = rec.as_object_mut() {
                         obj.insert("pendingInterject".to_string(), serde_json::json!(true));
                     }
@@ -265,7 +270,12 @@ pub(super) fn build_tray_state(state: &Arc<ServerState>) -> ServerMsg {
     // Away mode and mute: the picture for the icon, the menu group and each Agent's two toggles.
     let away_picture = away_snapshot(state);
     for a in agents.iter_mut() {
-        if pending_ij.iter().any(|p| p == &a.session_id) {
+        if pending_ij.iter().any(|p| p == &a.session_id)
+            && state
+                .interject
+                .pending_for(&a.session_id, QueueScope::for_name(Some(&a.kind)))
+                > 0
+        {
             a.pending_interject = true;
         }
         a.mode = away_picture
@@ -411,10 +421,13 @@ pub(super) async fn handle_tray_sub(mut reader: Reader, w: Writer, state: &Arc<S
 pub(super) fn interject_submit(
     state: &Arc<ServerState>,
     session_id: &str,
+    scope: QueueScope,
     text: &str,
     attachments: Vec<crate::models::FileAttachment>,
 ) {
-    state.interject.submit(session_id, text, attachments);
+    state
+        .interject
+        .submit_for(session_id, scope, text, attachments);
     state.interject.persist();
     broadcast_agents_state(state);
 }
@@ -451,20 +464,31 @@ pub(super) async fn handle_interject_composer(
                 text,
                 attachments,
             })) => {
-                interject_submit(state, &sid, &text, attachments);
+                interject_submit(
+                    state,
+                    &sid,
+                    QueueScope::for_session_id(state, &sid),
+                    &text,
+                    attachments,
+                );
             }
             Ok(Some(ClientMsg::InterjectClear { session_id: sid })) => {
-                if state.interject.clear(&sid) {
+                if state
+                    .interject
+                    .clear_for(&sid, QueueScope::for_session_id(state, &sid))
+                {
                     state.interject.persist();
                     broadcast_agents_state(state);
                 }
             }
             Ok(Some(ClientMsg::InterjectQuery { session_id: sid })) => {
+                let scope = QueueScope::for_session_id(state, &sid);
+                let (entries, text) = state.interject.view(&sid, scope, true);
                 let _ = ipc::write_msg(
                     &mut w,
                     &ServerMsg::InterjectState {
-                        text: state.interject.full_text(&sid),
-                        entries: state.interject.ordinary_count(&sid),
+                        text,
+                        entries,
                         attachments: state.interject.attachments(&sid),
                     },
                 )
@@ -812,7 +836,11 @@ mod hold_tests {
             let mut writer: Writer = Box::new(daemon);
             let expected = if held {
                 state.interject.composer_opened("s");
-                let PollOutcome::Hold(mut rx) = state.interject.poll("s") else {
+                let turn_guard = Arc::new(());
+                let PollOutcome::Hold(mut rx) = state
+                    .interject
+                    .poll_for_turn("s", Arc::downgrade(&turn_guard))
+                else {
                     panic!()
                 };
                 let (_, written) = state.interject.append_feishu("s", "first", "owner");
@@ -821,7 +849,8 @@ mod hold_tests {
                 InterjectAction::Release
             } else {
                 state.interject.append_feishu("s", "first", "owner");
-                assert!(answer_interject_poll(&state, &mut writer, "s")
+                let batch = take_with_receipts(&state, "s", || state.interject.poll_codex("s"));
+                assert!(answer_interject_batch(&state, &mut writer, "s", batch)
                     .await
                     .is_none());
                 InterjectAction::None
@@ -908,7 +937,7 @@ mod hold_tests {
             if disconnect {
                 let PollOutcome::Message {
                     receipt_channels, ..
-                } = disk.poll("s")
+                } = disk.poll_codex("s")
                 else {
                     panic!("the next hook must receive both messages")
                 };

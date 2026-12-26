@@ -47,6 +47,21 @@ impl InterjectReply {
     }
 }
 
+/// Legacy interjections use only the session ID. A numbered Feishu command
+/// additionally identifies Codex, even after all registry history is gone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum QueueScope {
+    #[default]
+    Ordinary,
+    Codex,
+}
+
+impl QueueScope {
+    fn includes(self, item: &InterjectEntry) -> bool {
+        self == Self::Codex || item.feishu_owner.is_none()
+    }
+}
+
 /// A numbered input restored from disk can outlive the registry's recent history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RestoredFeishu {
@@ -177,7 +192,7 @@ pub enum WaitOutcome {
     #[cfg(target_os = "macos")]
     Feishu {
         id: String,
-        turn: Option<Weak<()>>,
+        turn: Weak<()>,
         written: oneshot::Sender<()>,
     },
     /// 放行（composer 取消 / 关窗 / 消息被并发的另一个 hook 拿走）。
@@ -216,6 +231,7 @@ fn turn_expired(turn: Option<&Weak<()>>) -> bool {
 #[derive(Default)]
 struct Entry {
     writing: Weak<()>,
+    writing_scope: QueueScope,
     // A poll has already removed its batch. Other queue saves must still see
     // the complete mixed batch until the frame succeeds or is requeued.
     hook: Weak<Vec<InterjectEntry>>,
@@ -234,6 +250,17 @@ struct Entry {
 }
 
 impl Entry {
+    fn pending_for(&self, scope: QueueScope) -> usize {
+        if scope == QueueScope::Codex {
+            self.entries.len()
+        } else {
+            self.entries
+                .iter()
+                .filter(|item| scope.includes(item))
+                .count()
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.entries.is_empty()
             && self.composers == 0
@@ -253,6 +280,11 @@ impl Entry {
     fn track(&mut self, entries: Vec<InterjectEntry>) -> InterjectDelivery {
         let batch = InterjectDelivery::from_entries(entries);
         self.writing = Arc::downgrade(&batch.writing);
+        self.writing_scope = if batch.has_numbered_feishu() {
+            QueueScope::Codex
+        } else {
+            QueueScope::Ordinary
+        };
         self.hook = Arc::downgrade(&batch.entries);
         self.hook_channels.clear();
         self.handoff.clear();
@@ -282,16 +314,48 @@ impl Entry {
         Vec::new()
     }
 
-    fn finish_session(&mut self) -> bool {
-        let had = !self.entries.is_empty() || self.writing.strong_count() != 0;
-        self.writing = Weak::new();
-        self.hook = Weak::new();
-        self.hook_channels.clear();
-        self.handoff.clear();
-        self.answer_request = None;
-        self.entries.clear();
-        self.receipt_channels.clear();
-        for w in self.waiters.drain(..) {
+    /// A non-Codex reader may consume the ordinary part of a mixed queue.
+    /// Never spend the numbered sender's receipt on that partial read.
+    fn take_ordinary_receipts(&mut self, removed: &[InterjectEntry]) -> Vec<String> {
+        if self.entries.iter().any(|item| item.feishu_owner.is_none()) {
+            return Vec::new();
+        }
+        let mut channels: Vec<_> = self
+            .receipt_channels
+            .extract_if(.., |ch| ch != "feishu")
+            .collect();
+        if removed.iter().any(|item| item.unscoped_feishu) {
+            channels.push("feishu".to_owned());
+        }
+        channels
+    }
+
+    fn discard(&mut self, scope: QueueScope, keep_replies: bool) -> bool {
+        let before = self.entries.len();
+        self.entries
+            .retain(|item| !scope.includes(item) || (keep_replies && item.reply.is_some()));
+        let numbered = self.entries.iter().any(|item| item.feishu_owner.is_some());
+        self.receipt_channels
+            .retain(|channel| numbered && channel == "feishu");
+        before != self.entries.len()
+    }
+
+    fn finish_session(&mut self, scope: QueueScope) -> bool {
+        let mut had = self.discard(scope, false);
+        // The batch may already be outside the queue, including an idle
+        // submission that could still restore its input after a failed write.
+        if scope == QueueScope::Codex || self.writing_scope == QueueScope::Ordinary {
+            had |= self.writing.strong_count() != 0;
+            self.writing = Weak::new();
+            self.hook = Weak::new();
+            self.hook_channels.clear();
+            self.handoff.clear();
+            self.answer_request = None;
+        }
+        for w in self
+            .waiters
+            .extract_if(.., |w| scope == QueueScope::Codex || w.turn.is_none())
+        {
             let _ = w.sender.send(WaitOutcome::Release);
         }
         had
@@ -301,7 +365,7 @@ impl Entry {
     /// until its next ordinary delivery. An explicit session end always calls finish_session.
     fn prune_unregistered(&mut self) -> bool {
         if !cfg!(target_os = "macos") {
-            return self.finish_session();
+            return self.finish_session(QueueScope::Codex);
         }
         let before = self.entries.len();
         self.entries.retain(|item| item.restored_feishu.is_some());
@@ -315,7 +379,7 @@ impl Entry {
                 .upgrade()
                 .is_some_and(|batch| batch.iter().any(|item| item.restored_feishu.is_some()))
         {
-            return self.finish_session() || removed;
+            return self.finish_session(QueueScope::Codex) || removed;
         }
         let channels = self.receipt_channels.len();
         self.receipt_channels
@@ -366,6 +430,9 @@ pub struct InterjectStore {
     // The IDs on disk can outlive a failed cleanup. Keep their terminal
     // answers available until an atomic queue write retires the references.
     persist_lock: Mutex<HashMap<String, String>>,
+    // An unreadable snapshot is never proof of an empty queue. Keep the file
+    // and its recovery evidence intact until the next successful startup.
+    recovery_failed: bool,
 }
 
 /// Capture the sender-bound subset under the same reservation as the answer text.
@@ -434,28 +501,46 @@ impl InterjectStore {
             inner: Mutex::default(),
             path,
             persist_lock: Mutex::default(),
+            recovery_failed: false,
         }
     }
 
     /// Restore a test queue without any recorded terminal answers.
     #[cfg(test)]
     pub(crate) fn load_from(path: &Path) -> Self {
-        Self::load_reconciled(path, |_| Vec::new())
+        Self::load_reconciled(path, |_| Ok(Vec::new()))
     }
 
     /// Reconcile only interrupted answers, before any hook or command can see
     /// the queue. A saved decision without a successful result is insufficient.
     pub(crate) fn load_reconciled(
         path: &Path,
-        completed_ids: impl Fn(&str) -> Vec<String>,
+        completed_ids: impl Fn(&str) -> anyhow::Result<Vec<String>>,
     ) -> Self {
+        Self::restore(path, completed_ids).unwrap_or_else(|_| {
+            eprintln!("askhuman: cannot restore interjections, preserving the queue until restart");
+            Self {
+                recovery_failed: true,
+                ..Self::at(path.to_owned())
+            }
+        })
+    }
+
+    pub(crate) fn recovery_available(&self) -> bool {
+        !self.recovery_failed
+    }
+
+    fn restore(
+        path: &Path,
+        completed_ids: impl Fn(&str) -> anyhow::Result<Vec<String>>,
+    ) -> anyhow::Result<Self> {
         let store = Self::at(path.to_owned());
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return store;
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(store),
+            Err(error) => return Err(error.into()),
         };
-        let Ok(parsed) = serde_json::from_str::<Persisted>(&text) else {
-            return store;
-        };
+        let parsed: Persisted = serde_json::from_slice(&bytes)?;
         store
             .persist_lock
             .lock()
@@ -463,7 +548,7 @@ impl InterjectStore {
             .clone_from(&parsed.answer_requests);
         let mut consumed = HashSet::new();
         for request in parsed.answer_requests.values().collect::<HashSet<_>>() {
-            for id in completed_ids(request) {
+            for id in completed_ids(request)? {
                 if parsed.answer_requests.get(&id) == Some(request) {
                     consumed.insert(id);
                 }
@@ -546,7 +631,7 @@ impl InterjectStore {
         if !consumed.is_empty() {
             store.persist();
         }
-        store
+        Ok(store)
     }
 
     pub(crate) fn checkpointed_requests(&self) -> HashSet<String> {
@@ -572,7 +657,7 @@ impl InterjectStore {
             let map = self.inner.lock().unwrap();
             Self::snapshot_for_disk(&map)
         };
-        Self::write_snapshot(path, data, &mut durable)
+        self.write_snapshot(path, data, &mut durable)
     }
 
     fn snapshot_for_disk(map: &HashMap<String, Entry>) -> Persisted {
@@ -708,7 +793,7 @@ impl InterjectStore {
             entry.answer_request = request.map(str::to_owned);
             Self::snapshot_for_disk(&map)
         };
-        if let Err(error) = Self::write_snapshot(&self.path, data, &mut durable) {
+        if let Err(error) = self.write_snapshot(&self.path, data, &mut durable) {
             self.clear_handoff(sid, owner);
             eprintln!("askhuman: cannot checkpoint numbered interjections: {error}");
             return false;
@@ -730,10 +815,15 @@ impl InterjectStore {
     }
 
     fn write_snapshot(
+        &self,
         path: &Path,
         mut data: Persisted,
         durable: &mut HashMap<String, String>,
     ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.recovery_available(),
+            "interjection recovery unavailable"
+        );
         // Resolving one answer must not discard other interrupted associations.
         if !durable.is_empty() {
             for id in data.ids.values().flatten() {
@@ -755,15 +845,25 @@ impl InterjectStore {
         Ok(())
     }
 
-    /// Replace ordinary composer messages while preserving replies to Agent notes.
+    #[cfg(test)]
     pub fn submit(&self, session_id: &str, text: &str, attachments: Vec<FileAttachment>) {
+        self.submit_for(session_id, QueueScope::Codex, text, attachments);
+    }
+
+    /// Replace the composer's visible messages while preserving replies to Agent notes.
+    pub(crate) fn submit_for(
+        &self,
+        session_id: &str,
+        scope: QueueScope,
+        text: &str,
+        attachments: Vec<FileAttachment>,
+    ) {
         let text = text.trim();
         let attachments = normalize_attachments(attachments);
         let mut map = self.inner.lock().unwrap();
         let e = map.entry(session_id.to_string()).or_default();
         // GUI 覆盖会丢弃排队的 IM 插话 → 那些消息永不被消费，清掉其待回执登记（Q2：不回执）。
-        e.entries.retain(|entry| entry.reply.is_some());
-        e.receipt_channels.clear();
+        e.discard(scope, true);
         if !text.is_empty() || !attachments.is_empty() {
             e.entries.push(InterjectEntry {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -791,7 +891,25 @@ impl InterjectStore {
         attachments: Vec<FileAttachment>,
         receipt_channel: Option<&str>,
     ) -> usize {
-        self.append_pending(session_id, text, attachments, receipt_channel, None)
+        self.append_for(
+            session_id,
+            QueueScope::Ordinary,
+            text,
+            attachments,
+            receipt_channel,
+        )
+    }
+
+    /// A pending count must describe only the entries visible to the recipient.
+    pub(crate) fn append_for(
+        &self,
+        session_id: &str,
+        scope: QueueScope,
+        text: &str,
+        attachments: Vec<FileAttachment>,
+        receipt_channel: Option<&str>,
+    ) -> usize {
+        self.append_pending(session_id, scope, text, attachments, receipt_channel, None)
     }
 
     /// Checkpoint the reply before allowing the note to close or handing it to a hook.
@@ -816,7 +934,7 @@ impl InterjectStore {
                 attachments: normalize_attachments(attachments),
                 reply: Some(reply),
             });
-        let saved = Self::write_snapshot(&self.path, Self::snapshot_for_disk(&map), &mut durable);
+        let saved = self.write_snapshot(&self.path, Self::snapshot_for_disk(&map), &mut durable);
         let entry = map.get_mut(session_id).unwrap();
         if saved.is_ok() {
             Self::try_deliver(entry);
@@ -840,7 +958,7 @@ impl InterjectStore {
         let mut map = self.inner.lock().unwrap();
         move |session_id, text, owner| {
             Self::append_numbered(&mut map, session_id, text, owner, |entries| {
-                Self::write_snapshot(&self.path, Self::snapshot_for_disk(entries), &mut durable)
+                self.write_snapshot(&self.path, Self::snapshot_for_disk(entries), &mut durable)
             })
         }
     }
@@ -900,8 +1018,13 @@ impl InterjectStore {
         }
         let mut ack = None;
         for waiter in e.waiters.drain(..) {
+            // Only the registry's admitted Codex tool poll carries a turn.
+            let Some(turn) = waiter.turn else {
+                let _ = waiter.sender.send(WaitOutcome::Release);
+                continue;
+            };
             if ack.is_some()
-                || turn_expired(waiter.turn.as_ref())
+                || turn.strong_count() == 0
                 || e.entries.len() != 1
                 || e.writing.strong_count() != 0
             {
@@ -913,7 +1036,7 @@ impl InterjectStore {
                 .sender
                 .send(WaitOutcome::Feishu {
                     id: id.clone(),
-                    turn: waiter.turn,
+                    turn,
                     written,
                 })
                 .is_ok()
@@ -935,12 +1058,12 @@ impl InterjectStore {
         &self,
         sid: &str,
         id: &str,
-        turn: Option<Weak<()>>,
+        turn: Weak<()>,
     ) -> Option<InterjectDelivery> {
         let mut map = self.inner.lock().unwrap();
         let e = map.get_mut(sid)?;
         let first = e.entries.first()?;
-        if turn_expired(turn.as_ref())
+        if turn.strong_count() == 0
             || e.writing.strong_count() != 0
             || first.id != id
             || first.feishu_owner.is_none()
@@ -960,6 +1083,9 @@ impl InterjectStore {
         sid: &str,
         owner: &str,
     ) -> Result<Option<InterjectDelivery>, ()> {
+        if !self.recovery_available() {
+            return Err(());
+        }
         let mut durable = self.persist_lock.lock().unwrap();
         let mut map = self.inner.lock().unwrap();
         let Some(e) = map.get_mut(sid) else {
@@ -987,7 +1113,10 @@ impl InterjectStore {
         let receipts = std::mem::take(&mut e.receipt_channels);
         let snapshot = Self::snapshot_for_disk(&map);
         drop(map);
-        if Self::write_snapshot(&self.path, snapshot, &mut durable).is_err() {
+        if self
+            .write_snapshot(&self.path, snapshot, &mut durable)
+            .is_err()
+        {
             self.requeue_front(sid, delivery, receipts);
             return Err(());
         }
@@ -997,6 +1126,7 @@ impl InterjectStore {
     fn append_pending(
         &self,
         session_id: &str,
+        scope: QueueScope,
         text: &str,
         attachments: Vec<FileAttachment>,
         receipt_channel: Option<&str>,
@@ -1010,7 +1140,7 @@ impl InterjectStore {
                 .as_ref()
                 .is_none_or(|reply| reply.annotations.is_empty())
         {
-            return self.pending_count(session_id);
+            return self.pending_for(session_id, scope);
         }
         let mut map = self.inner.lock().unwrap();
         let e = map.entry(session_id.to_string()).or_default();
@@ -1033,7 +1163,7 @@ impl InterjectStore {
                 e.receipt_channels.push(ch.to_string());
             }
         }
-        let n = e.entries.len();
+        let n = e.pending_for(scope);
         if e.is_empty() {
             map.remove(session_id);
         }
@@ -1042,34 +1172,49 @@ impl InterjectStore {
 
     /// 撤回：清空该 session 的待送达条目（不动 composer/waiter）。返回是否原有内容（供调用方
     /// 决定 persist + 广播）。
+    #[cfg(test)]
     pub fn clear(&self, session_id: &str) -> bool {
+        self.clear_for(session_id, QueueScope::Ordinary)
+    }
+
+    pub(crate) fn clear_for(&self, session_id: &str, scope: QueueScope) -> bool {
         let mut map = self.inner.lock().unwrap();
         let Some(e) = map.get_mut(session_id) else {
             return false;
         };
-        let had = !e.entries.is_empty();
-        // 撤回＝这些消息不会被消费 → 不回执（Q2）。
-        e.entries.clear();
-        e.receipt_channels.clear();
+        let had = e.discard(scope, false);
         if e.is_empty() {
             map.remove(session_id);
         }
         had
     }
 
-    /// Text of ordinary entries editable by the desktop composer.
-    pub fn full_text(&self, session_id: &str) -> String {
+    /// The composer can edit ordinary entries but must preserve replies to notes.
+    pub(crate) fn view(
+        &self,
+        session_id: &str,
+        scope: QueueScope,
+        composer: bool,
+    ) -> (usize, String) {
         let map = self.inner.lock().unwrap();
-        map.get(session_id)
-            .map(|e| join_text(e.entries.iter().filter(|entry| entry.reply.is_none())))
-            .unwrap_or_default()
+        let Some(entry) = map.get(session_id) else {
+            return (0, String::new());
+        };
+        let visible = entry
+            .entries
+            .iter()
+            .filter(|item| scope.includes(item) && (!composer || item.reply.is_none()));
+        (visible.clone().count(), join_text(visible))
     }
 
+    #[cfg(test)]
+    pub fn full_text(&self, session_id: &str) -> String {
+        self.view(session_id, QueueScope::Codex, true).1
+    }
+
+    #[cfg(test)]
     pub fn queued_text(&self, session_id: &str) -> String {
-        let map = self.inner.lock().unwrap();
-        map.get(session_id)
-            .map(|e| join_text(&e.entries))
-            .unwrap_or_default()
+        self.view(session_id, QueueScope::Codex, false).1
     }
 
     /// Attachments editable by the desktop composer.
@@ -1099,20 +1244,16 @@ impl InterjectStore {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
     pub fn ordinary_count(&self, session_id: &str) -> usize {
-        let map = self.inner.lock().unwrap();
-        map.get(session_id).map_or(0, |e| {
-            e.entries
-                .iter()
-                .filter(|entry| entry.reply.is_none())
-                .count()
-        })
+        self.view(session_id, QueueScope::Codex, true).0
     }
 
     /// Reserve the same input as a poll until the answer commits or is abandoned.
     pub(crate) fn reserve_answer(
         &self,
         session_id: &str,
+        scope: QueueScope,
         owner: Weak<()>,
         saved_ids: Option<&[String]>,
     ) -> AnswerSnapshot {
@@ -1125,7 +1266,7 @@ impl InterjectStore {
             return snapshot;
         }
         for item in &entry.entries {
-            if saved_ids.is_some_and(|ids| !ids.contains(&item.id)) {
+            if !scope.includes(item) || saved_ids.is_some_and(|ids| !ids.contains(&item.id)) {
                 continue;
             }
             if item.feishu_owner.is_some() {
@@ -1137,6 +1278,7 @@ impl InterjectStore {
         }
         if !snapshot.entries.is_empty() {
             entry.writing = owner;
+            entry.writing_scope = scope;
             entry.handoff.clear();
             entry.answer_request = None;
         }
@@ -1149,7 +1291,8 @@ impl InterjectStore {
         session_id: &str,
         owner: Weak<()>,
     ) -> Vec<(String, Interjection)> {
-        self.reserve_answer(session_id, owner, None).entries
+        self.reserve_answer(session_id, QueueScope::Codex, owner, None)
+            .entries
     }
 
     #[cfg(test)]
@@ -1165,19 +1308,22 @@ impl InterjectStore {
     pub(crate) fn remove_delivered(
         &self,
         session_id: &str,
+        scope: QueueScope,
         ids: &[String],
     ) -> Option<ReadReceipts> {
         let mut map = self.inner.lock().unwrap();
         let entry = map.get_mut(session_id)?;
         let removed: Vec<_> = entry
             .entries
-            .extract_if(.., |e| ids.contains(&e.id))
+            .extract_if(.., |e| scope.includes(e) && ids.contains(&e.id))
             .collect();
         if removed.is_empty() {
             return None;
         }
         let channels = if entry.entries.is_empty() {
             std::mem::take(&mut entry.receipt_channels)
+        } else if scope == QueueScope::Ordinary {
+            entry.take_ordinary_receipts(&removed)
         } else if removed.iter().any(|e| e.feishu_owner.is_some()) {
             entry.take_feishu_receipt()
         } else {
@@ -1191,9 +1337,15 @@ impl InterjectStore {
     }
 
     /// 待送达条数（IM 回执用）。
+    #[cfg(test)]
     pub fn pending_count(&self, session_id: &str) -> usize {
+        self.pending_for(session_id, QueueScope::Codex)
+    }
+
+    pub(crate) fn pending_for(&self, session_id: &str, scope: QueueScope) -> usize {
         let map = self.inner.lock().unwrap();
-        map.get(session_id).map(|e| e.entries.len()).unwrap_or(0)
+        map.get(session_id)
+            .map_or(0, |entry| entry.pending_for(scope))
     }
 
     /// 有待送达条目的 session 集合（AgentsState 快照注入 `pendingInterject` 徽标）。
@@ -1209,6 +1361,13 @@ impl InterjectStore {
     /// Message 分支消费了队列，调用方需随后 `persist` + 广播徽标变化。
     pub fn poll(&self, session_id: &str) -> PollOutcome {
         self.poll_inner(session_id, None)
+    }
+
+    /// Exercise an immediate Codex read in tests without keeping a turn alive.
+    #[cfg(all(test, target_os = "macos"))]
+    pub(crate) fn poll_codex(&self, session_id: &str) -> PollOutcome {
+        let turn = Arc::new(());
+        self.poll_for_turn(session_id, Arc::downgrade(&turn))
     }
 
     /// A held poll may outlive the turn that admitted it, even on a live hook connection.
@@ -1227,6 +1386,20 @@ impl InterjectStore {
         };
         if e.writing.strong_count() != 0 {
             return PollOutcome::None;
+        }
+        if turn.is_none() && e.entries.iter().any(|item| item.feishu_owner.is_some()) {
+            let ordinary: Vec<_> = e
+                .entries
+                .extract_if(.., |item| item.feishu_owner.is_none())
+                .collect();
+            if ordinary.is_empty() {
+                return PollOutcome::None;
+            }
+            let receipt_channels = e.take_ordinary_receipts(&ordinary);
+            return PollOutcome::Message {
+                delivery: e.track(ordinary),
+                receipt_channels,
+            };
         }
         if !e.entries.is_empty() {
             let delivery = e.take_delivery();
@@ -1273,12 +1446,12 @@ impl InterjectStore {
 
     /// 会话结束：清空条目 + 放行所有等待者。composer 计数是连接态、保留（窗口连接断开时自行归零）。
     /// 返回是否清掉了待送达条目（供调用方决定 persist + 广播）。
-    pub fn remove_session(&self, session_id: &str) -> bool {
+    pub(crate) fn remove_session(&self, session_id: &str, scope: QueueScope) -> bool {
         let mut map = self.inner.lock().unwrap();
         let Some(e) = map.get_mut(session_id) else {
             return false;
         };
-        let had = e.finish_session();
+        let had = e.finish_session(scope);
         if e.is_empty() {
             map.remove(session_id);
         }
@@ -1342,7 +1515,11 @@ impl InterjectStore {
     /// 若有存活的等待者则把当前队列整体交付给其中一个（其余 Release）并清空队列。
     /// 无等待者 / 队列为空则不动。
     fn try_deliver(e: &mut Entry) {
-        if e.entries.is_empty() || e.waiters.is_empty() || e.writing.strong_count() != 0 {
+        if e.entries.is_empty()
+            || e.waiters.is_empty()
+            || e.writing.strong_count() != 0
+            || e.entries.iter().any(|item| item.feishu_owner.is_some())
+        {
             // An empty submission leaves the composer open and live hooks waiting.
             e.prune_waiters();
             return;
@@ -1374,6 +1551,177 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn unknown_queue_at_startup_blocks_reordering_and_snapshot_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = InterjectStore::load_from(&path);
+        assert!(matches!(queue.take_idle_feishu("s", "owner"), Ok(None)));
+        queue.persist();
+        let valid_empty = InterjectStore::load_from(&path);
+        assert!(matches!(
+            valid_empty.take_idle_feishu("s", "owner"),
+            Ok(None)
+        ));
+        valid_empty.reserve_feishu_append()("s", "first", "owner").unwrap();
+        let original = std::fs::read(&path).unwrap();
+
+        // A directory exercises a read error even when running as root.
+        // Restore the real file before the next operation, as after a transient failure.
+        for read_error in [true, false] {
+            if read_error {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, b"{").unwrap();
+            }
+            let failed = InterjectStore::load_from(&path);
+            if read_error {
+                std::fs::remove_dir(&path).unwrap();
+            }
+            std::fs::write(&path, &original).unwrap();
+            assert!(failed.take_idle_feishu("s", "owner").is_err());
+            assert!(failed.reserve_feishu_append()("s", "later", "owner").is_err());
+            assert_eq!(failed.pending_count("s"), 0);
+            failed.append("other", "separate", vec![], None);
+            failed.persist();
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
+        let restored = InterjectStore::load_from(&path);
+        let batch = restored.take_idle_feishu("s", "owner").unwrap().unwrap();
+        assert_eq!(
+            InterjectStore::merge_text(&batch, "later"),
+            "first\n\nlater"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordinary_poll_cannot_take_restored_numbered_input_with_the_same_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("interject.json");
+        let original = InterjectStore::at(path.clone());
+        original.reserve_feishu_append()("s", "earlier", "owner").unwrap();
+        let queue = InterjectStore::load_from(&path);
+        assert!(!queue.retain_sessions(|_, _| false));
+        assert!(matches!(queue.poll("s"), PollOutcome::None));
+        let turn = Arc::new(());
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = queue.poll_for_turn("s", Arc::downgrade(&turn))
+        else {
+            panic!("Codex must still receive the retained input");
+        };
+        assert_eq!(delivery.text, "earlier");
+        assert_eq!(receipt_channels, ["feishu"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_a_codex_waiter_can_claim_a_numbered_append() {
+        let store = InterjectStore::new();
+        store.composer_opened("s");
+        let turn = Arc::new(());
+        let PollOutcome::Hold(mut other) = store.poll("s") else {
+            panic!()
+        };
+        let PollOutcome::Hold(mut codex) = store.poll_for_turn("s", Arc::downgrade(&turn)) else {
+            panic!()
+        };
+        let (_, ack) = store.append_feishu("s", "private", "owner");
+        assert!(matches!(other.try_recv(), Ok(WaitOutcome::Release)));
+        let WaitOutcome::Feishu { id, turn, written } = codex.try_recv().unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            store.take_held_feishu("s", &id, turn).unwrap().text,
+            "private"
+        );
+        written.send(()).unwrap();
+        assert_eq!(ack.unwrap().try_recv(), Ok(()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ordinary_reads_and_edits_leave_numbered_input_and_its_receipt_intact() {
+        let store = InterjectStore::new();
+        let scope = QueueScope::Ordinary;
+        store.append_feishu("s", "first", "owner");
+        assert_eq!(
+            store.append_for("s", scope, "ordinary", vec![], Some("slack")),
+            1
+        );
+        store.append_feishu("s", "second", "owner");
+        let ids: Vec<_> = store.snapshot("s").into_iter().map(|(id, _)| id).collect();
+        assert_eq!(store.view("s", scope, false), (1, "ordinary".to_owned()));
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = store.poll("s")
+        else {
+            panic!("the ordinary hook must receive its own input");
+        };
+        assert_eq!(delivery.text, "ordinary");
+        assert_eq!(receipt_channels, ["slack"]);
+        store.requeue_front("s", delivery, receipt_channels);
+        let owner = Arc::new(());
+        let answer = store.reserve_answer("s", scope, Arc::downgrade(&owner), Some(&ids));
+        assert!(answer.numbered_ids.is_empty());
+        assert_eq!(answer.entries.len(), 1);
+        assert_eq!(answer.entries[0].0, ids[1]);
+        let read = store.remove_delivered("s", scope, &ids).unwrap();
+        assert_eq!(read.channels, ["slack"]);
+        assert!(read.feishu_owners.is_empty());
+        drop(owner);
+        store.submit_for("s", scope, "replacement", vec![]);
+        assert_eq!(store.view("s", scope, true), (1, "replacement".to_owned()));
+        assert!(store.clear_for("s", scope));
+        assert!(!store.clear_for("s", scope));
+        assert!(!store.remove_session("s", scope));
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = store.poll_codex("s")
+        else {
+            panic!("the numbered input must still be queued");
+        };
+        assert_eq!(delivery.text, "first\n\nsecond");
+        assert_eq!(receipt_channels, ["feishu"]);
+        assert_eq!(
+            delivery.read_receipts(receipt_channels).feishu_owners,
+            HashSet::from(["owner".to_owned()])
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn another_session_end_cannot_invalidate_a_codex_hold_or_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = InterjectStore::at(dir.path().join("interject.json"));
+        let turn = Arc::new(());
+        store.composer_opened("s");
+        let PollOutcome::Hold(mut hook) = store.poll_for_turn("s", Arc::downgrade(&turn)) else {
+            panic!("expected a held Codex tool");
+        };
+        assert!(!store.remove_session("s", QueueScope::Ordinary));
+        store.append_feishu("s", "first", "owner");
+        let WaitOutcome::Feishu { id, turn, .. } = hook.try_recv().unwrap() else {
+            panic!("the original Codex tool must still be waiting");
+        };
+        let delivery = store.take_held_feishu("s", &id, turn).unwrap();
+        assert!(!store.remove_session("s", QueueScope::Ordinary));
+        assert!(store.checkpoint_hook("s", &delivery));
+        store.requeue_front("s", delivery, vec!["feishu".into()]);
+        let idle = store.take_idle_feishu("s", "owner").unwrap().unwrap();
+        assert!(!store.remove_session("s", QueueScope::Ordinary));
+        store.requeue_front("s", idle, vec!["feishu".into()]);
+        assert_eq!(store.queued_text("s"), "first");
+        assert!(store.remove_session("s", QueueScope::Codex));
+        assert_eq!(store.pending_count("s"), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn failed_numbered_append_preserves_waiters_and_existing_receipt_channels() {
         use tokio::sync::oneshot::error::TryRecvError;
 
@@ -1381,7 +1729,8 @@ mod tests {
         let path = dir.path().join("queue.json");
         let queue = InterjectStore::at(path.clone());
         queue.composer_opened("held");
-        let PollOutcome::Hold(mut rx) = queue.poll("held") else {
+        let active = Arc::new(());
+        let PollOutcome::Hold(mut rx) = queue.poll_for_turn("held", Arc::downgrade(&active)) else {
             panic!()
         };
         queue.append("other", "previous", vec![], Some("telegram"));
@@ -1415,7 +1764,7 @@ mod tests {
         let queue = InterjectStore::at(path.clone());
         queue.append_feishu("s", "first", "owner");
         queue.persist();
-        let PollOutcome::Message { delivery, .. } = queue.poll("s") else {
+        let PollOutcome::Message { delivery, .. } = queue.poll_codex("s") else {
             panic!()
         };
         // A concurrent save before the writer starts must retain ordinary unread text.
@@ -1430,7 +1779,7 @@ mod tests {
         let PollOutcome::Message {
             delivery: retry,
             receipt_channels,
-        } = restarted.poll("s")
+        } = restarted.poll_codex("s")
         else {
             panic!()
         };
@@ -1475,7 +1824,7 @@ mod tests {
             .unwrap();
         queue.append_feishu("s", "numbered", "owner");
         let mut expected = queue.snapshot("s");
-        let PollOutcome::Message { delivery, .. } = queue.poll("s") else {
+        let PollOutcome::Message { delivery, .. } = queue.poll_codex("s") else {
             panic!()
         };
         queue.persist();
@@ -1495,7 +1844,7 @@ mod tests {
         let PollOutcome::Message {
             delivery: retry,
             receipt_channels,
-        } = restarted.poll("s")
+        } = restarted.poll_codex("s")
         else {
             panic!()
         };
@@ -1506,7 +1855,7 @@ mod tests {
         assert_eq!(twice.snapshot("s"), expected);
         let PollOutcome::Message {
             receipt_channels, ..
-        } = twice.poll("s")
+        } = twice.poll_codex("s")
         else {
             panic!()
         };
@@ -1545,7 +1894,7 @@ mod tests {
         interrupted.persist();
         let settled = InterjectStore::load_reconciled(&path, |request| {
             assert_eq!(request, "request");
-            ids.clone()
+            Ok(ids.clone())
         });
         assert!(settled.checkpointed_requests().is_empty());
         assert_eq!(settled.snapshot("s"), entries[2..]);
@@ -1572,17 +1921,19 @@ mod tests {
 
         assert!(queue.checkpoint_answer("s", &owner, &ids, "request"));
         queue.persist();
-        queue.remove_delivered("s", &ids).unwrap();
+        queue
+            .remove_delivered("s", QueueScope::Codex, &ids)
+            .unwrap();
         // A final result settles only the prepared IDs for that exact request.
         let checkpoint = std::fs::read(&path).unwrap();
         let settled = InterjectStore::load_reconciled(&path, |request| {
             assert_eq!(request, "request");
-            ids.to_vec()
+            Ok(ids.to_vec())
         });
         assert_eq!(settled.queued_text("s"), "later");
         let PollOutcome::Message {
             receipt_channels, ..
-        } = settled.poll("s")
+        } = settled.poll_codex("s")
         else {
             panic!()
         };
@@ -1603,7 +1954,7 @@ mod tests {
         let PollOutcome::Message {
             delivery,
             receipt_channels,
-        } = twice.poll("s")
+        } = twice.poll_codex("s")
         else {
             panic!()
         };
@@ -1628,13 +1979,19 @@ mod tests {
         };
         let a = prepare("a", &first);
         let b = prepare("b", &second);
+        let saved = std::fs::read(&path).unwrap();
+        let unavailable = InterjectStore::load_reconciled(&path, |_| anyhow::bail!("offline"));
+        assert!(!unavailable.recovery_available());
+        assert!(unavailable.pending_sessions().is_empty());
+        unavailable.persist();
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
         // Only a matching decision and entry pair is conclusive.
         let restored = InterjectStore::load_reconciled(&path, |request| {
-            if request == "a" {
+            Ok(if request == "a" {
                 vec![a.clone(), b.clone()]
             } else {
                 Vec::new()
-            }
+            })
         });
         assert_eq!(restored.pending_count("a"), 0);
         assert_eq!(restored.pending_count("b"), 1);
@@ -1644,7 +2001,7 @@ mod tests {
         );
         let again = InterjectStore::load_reconciled(&path, |request| {
             assert_eq!(request, "b");
-            vec![b.clone()]
+            Ok(vec![b.clone()])
         });
         assert!(again.pending_sessions().is_empty());
         assert!(again.checkpointed_requests().is_empty());
@@ -1741,6 +2098,7 @@ mod tests {
         store.append("s", "first", vec![ordinary.clone()], Some("slack"));
         store.append_pending(
             "s",
+            QueueScope::Ordinary,
             "reply",
             vec![reply_file.clone()],
             None,
@@ -1774,14 +2132,19 @@ mod tests {
 
         assert_eq!(
             store
-                .remove_delivered("s", std::slice::from_ref(&first_id))
+                .remove_delivered("s", QueueScope::Ordinary, std::slice::from_ref(&first_id))
                 .map(|r| r.channels),
             Some(vec![])
         );
-        assert_eq!(store.remove_delivered("s", &[first_id]), None);
+        assert_eq!(
+            store.remove_delivered("s", QueueScope::Ordinary, &[first_id]),
+            None
+        );
         assert_eq!(store.queued_text("s"), "later");
         assert_eq!(
-            store.remove_delivered("s", &[later_id]).map(|r| r.channels),
+            store
+                .remove_delivered("s", QueueScope::Ordinary, &[later_id])
+                .map(|r| r.channels),
             Some(vec!["slack".into(), "ios:phone".into()])
         );
     }
@@ -1794,6 +2157,7 @@ mod tests {
         let quote = format!(" a\n  {}", "界".repeat(205));
         store.append_pending(
             "s",
+            QueueScope::Ordinary,
             "",
             Vec::new(),
             None,
@@ -1915,7 +2279,7 @@ mod tests {
         assert!(s.take_idle_feishu("s", "scope").is_err());
         assert_eq!(s.full_text("s"), "first");
         assert!(
-            matches!(s.poll("s"), PollOutcome::Message { receipt_channels, .. } if receipt_channels == ["feishu"])
+            matches!(s.poll_codex("s"), PollOutcome::Message { receipt_channels, .. } if receipt_channels == ["feishu"])
         );
     }
 
@@ -1942,7 +2306,7 @@ mod tests {
             let PollOutcome::Message {
                 delivery,
                 receipt_channels,
-            } = s.poll("s")
+            } = s.poll_codex("s")
             else {
                 panic!()
             };
@@ -1959,7 +2323,8 @@ mod tests {
     fn answering_and_held_hooks_share_one_delivery() {
         let store = InterjectStore::new();
         store.composer_opened("s");
-        let PollOutcome::Hold(mut rx) = store.poll("s") else {
+        let active = Arc::new(());
+        let PollOutcome::Hold(mut rx) = store.poll_for_turn("s", Arc::downgrade(&active)) else {
             panic!()
         };
         store.append_feishu("s", "one", "scope");
@@ -1970,11 +2335,11 @@ mod tests {
         let entries = store.snapshot_for_answer("s", Arc::downgrade(&answer));
         assert_eq!(entries[0].0, id);
         assert!(store.take_held_feishu("s", &id, turn).is_none());
-        assert!(matches!(store.poll("s"), PollOutcome::None));
+        assert!(matches!(store.poll_codex("s"), PollOutcome::None));
         assert!(store.take_idle_feishu("s", "scope").is_err());
         assert!(store.snapshot_for_answer("s", Weak::new()).is_empty());
         drop(answer);
-        assert!(matches!(store.poll("s"), PollOutcome::Message { .. }));
+        assert!(matches!(store.poll_codex("s"), PollOutcome::Message { .. }));
     }
 
     #[cfg(target_os = "macos")]
@@ -1982,7 +2347,8 @@ mod tests {
     fn held_feishu_delivery_leaves_a_later_append_and_its_receipt() {
         let store = InterjectStore::new();
         store.composer_opened("s");
-        let PollOutcome::Hold(mut rx) = store.poll("s") else {
+        let active = Arc::new(());
+        let PollOutcome::Hold(mut rx) = store.poll_for_turn("s", Arc::downgrade(&active)) else {
             panic!()
         };
         store.append_feishu("s", "one", "scope");
@@ -1994,12 +2360,12 @@ mod tests {
             .take_held_feishu("s", &id, turn)
             .expect("the original input");
         assert_eq!(first.text, "one");
-        assert!(matches!(store.poll("s"), PollOutcome::None));
+        assert!(matches!(store.poll_codex("s"), PollOutcome::None));
         drop(first);
         let PollOutcome::Message {
             delivery,
             receipt_channels,
-        } = store.poll("s")
+        } = store.poll_codex("s")
         else {
             panic!()
         };
@@ -2015,11 +2381,11 @@ mod tests {
         let PollOutcome::Message {
             delivery,
             receipt_channels,
-        } = store.poll("s")
+        } = store.poll_codex("s")
         else {
             panic!()
         };
-        store.remove_session("s");
+        store.remove_session("s", QueueScope::Codex);
         store.append_feishu("s", "two", "scope");
         store.requeue_front("s", delivery, receipt_channels);
         assert_eq!(store.full_text("s"), "two");
@@ -2053,7 +2419,7 @@ mod tests {
         s.append("s", "second", Vec::new(), Some("slack"));
         s.persist();
         let s = InterjectStore::load_from(&path);
-        let read = s.remove_delivered("s", &[id]).unwrap();
+        let read = s.remove_delivered("s", QueueScope::Codex, &[id]).unwrap();
         assert_eq!(read.channels, ["feishu"]);
         assert_eq!(read.feishu_owners, HashSet::from(["original".to_owned()]));
         s.append_feishu("s", "third", "original");
@@ -2061,7 +2427,7 @@ mod tests {
         let PollOutcome::Message {
             delivery,
             receipt_channels,
-        } = s.poll("s")
+        } = s.poll_codex("s")
         else {
             panic!()
         };
@@ -2174,10 +2540,10 @@ mod tests {
         let PollOutcome::Hold(rx) = s.poll("s1") else {
             panic!("expected hold")
         };
-        assert!(!s.remove_session("s1")); // 条目已被消费 → 无条目变化，但等待者被放行
+        assert!(!s.remove_session("s1", QueueScope::Ordinary)); // Only the waiter remains after the message was consumed.
         assert!(matches!(rx.blocking_recv().unwrap(), WaitOutcome::Release));
         s.submit("s2", "y", Vec::new());
-        assert!(s.remove_session("s2"));
+        assert!(s.remove_session("s2", QueueScope::Ordinary));
         assert_eq!(s.pending_count("s2"), 0);
     }
 
@@ -2209,7 +2575,7 @@ mod tests {
         let PollOutcome::Message {
             delivery,
             receipt_channels,
-        } = restored.poll("s")
+        } = restored.poll_codex("s")
         else {
             panic!("missing numbered input")
         };
@@ -2217,7 +2583,7 @@ mod tests {
         assert_eq!(delivery.text, "first\n\nsecond");
         assert!(restored.checkpoint_hook("s", &delivery));
         assert!(!restored.retain_sessions(|_, _| false));
-        assert!(restored.remove_session("s"));
+        assert!(restored.remove_session("s", QueueScope::Codex));
         // A failed write completing after SessionEnd cannot restore the batch.
         restored.requeue_front("s", delivery, receipt_channels);
         restored.persist();
@@ -2238,7 +2604,7 @@ mod tests {
         assert_eq!(s.full_text("cli"), "earlier");
         assert_eq!(s.pending_count("unknown"), 0);
         assert_eq!(s.pending_count("ordinary"), 0);
-        assert!(s.remove_session("cli"));
+        assert!(s.remove_session("cli", QueueScope::Codex));
         assert_eq!(s.pending_count("cli"), 0);
     }
 
@@ -2340,7 +2706,7 @@ mod tests {
                     assert!(matches!(s.poll("s1"), PollOutcome::None));
                 }
                 "remove" => {
-                    assert!(s.remove_session("s1"));
+                    assert!(s.remove_session("s1", QueueScope::Ordinary));
                     assert!(matches!(s.poll("s1"), PollOutcome::None));
                 }
                 _ => unreachable!(),

@@ -123,6 +123,22 @@ fn fingerprint_of(task: &TaskRequest, ignore_todo_queue: bool) -> String {
         feed("askUserQuestion");
     }
 
+    // A Codex answer can contain a numbered Feishu message. Neither a
+    // concurrent follower nor a replay may deliver it to another agent
+    // using the same opaque session ID.
+    #[cfg(target_os = "macos")]
+    if task
+        .agent_session_id
+        .as_deref()
+        .is_some_and(|id| !id.trim().is_empty())
+        && task
+            .agent_kind
+            .as_deref()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("codex"))
+    {
+        feed("codex");
+    }
+
     format!("{:x}", hasher.finalize())
 }
 
@@ -365,6 +381,32 @@ mod tests {
         anonymous.agent_session_id = None;
         anonymous.mcp_instance_id = None;
         assert!(conversation_key(&anonymous).is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn coalescing_and_replay_cannot_share_numbered_codex_input_with_another_agent() {
+        for whats_next in [false, true] {
+            let mut original = task();
+            original.agent_kind = Some("codex".into());
+            original.whats_next = whats_next;
+            let mut other = original.clone();
+            for kind in [None, Some("claude")] {
+                other.agent_kind = kind.map(str::to_owned);
+                assert_eq!(session_key(&original), session_key(&other));
+                assert_ne!(fingerprint(&original), fingerprint(&other));
+                assert_ne!(
+                    coalesce_fingerprint(&original),
+                    coalesce_fingerprint(&other)
+                );
+            }
+            other.agent_kind = Some(" Codex ".into());
+            assert_eq!(fingerprint(&original), fingerprint(&other));
+            assert_eq!(
+                coalesce_fingerprint(&original),
+                coalesce_fingerprint(&other)
+            );
+        }
     }
 
     #[test]
