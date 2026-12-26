@@ -299,6 +299,15 @@ impl Entry {
             .collect()
     }
 
+    // A Codex answer keeps its selection in entries until it commits. A hook
+    // detaches its batch, so later appends are still available to the sender.
+    #[cfg(target_os = "macos")]
+    fn numbered_feishu_reserved(&self) -> bool {
+        self.writing_scope == QueueScope::Codex
+            && self.writing.strong_count() != 0
+            && self.hook.strong_count() == 0
+    }
+
     /// A partial read can finish the numbered Feishu input while leaving
     /// unrelated appends for the next consumer.
     fn take_feishu_receipt(&mut self) -> Vec<String> {
@@ -1189,6 +1198,50 @@ impl InterjectStore {
         had
     }
 
+    #[cfg(target_os = "macos")]
+    pub(crate) fn view_numbered_feishu(&self, sid: &str, owner: &str) -> (usize, String) {
+        let map = self.inner.lock().unwrap();
+        let Some(entry) = map.get(sid).filter(|e| !e.numbered_feishu_reserved()) else {
+            return (0, String::new());
+        };
+        let visible = entry
+            .entries
+            .iter()
+            .filter(|item| item.feishu_owner.as_deref() == Some(owner));
+        (visible.clone().count(), join_text(visible))
+    }
+
+    /// Publish a withdrawal only after the remaining queue is on disk.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn withdraw_numbered_feishu(&self, sid: &str, owner: &str) -> anyhow::Result<bool> {
+        let mut durable = self.persist_lock.lock().unwrap();
+        let mut map = self.inner.lock().unwrap();
+        let Some(entry) = map.get_mut(sid) else {
+            return Ok(false);
+        };
+        let owned = |item: &InterjectEntry| item.feishu_owner.as_deref() == Some(owner);
+        if !entry.entries.iter().any(owned) {
+            return Ok(false);
+        }
+        anyhow::ensure!(!entry.numbered_feishu_reserved(), "delivery in progress");
+        let previous = entry.entries.clone();
+        let channels = entry.receipt_channels.clone();
+        entry.entries.retain(|item| !owned(item));
+        entry.take_feishu_receipt();
+        if let Err(error) =
+            self.write_snapshot(&self.path, Self::snapshot_for_disk(&map), &mut durable)
+        {
+            let entry = map.get_mut(sid).unwrap();
+            entry.entries = previous;
+            entry.receipt_channels = channels;
+            return Err(error);
+        }
+        if map[sid].is_empty() {
+            map.remove(sid);
+        }
+        Ok(true)
+    }
+
     /// The composer can edit ordinary entries but must preserve replies to notes.
     pub(crate) fn view(
         &self,
@@ -1614,6 +1667,99 @@ mod tests {
         };
         assert_eq!(delivery.text, "earlier");
         assert_eq!(receipt_channels, ["feishu"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn numbered_withdrawal_preserves_other_senders_and_ordinary_receipts_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = InterjectStore::at(path.clone());
+        queue.append_feishu("s", "first", "owner");
+        queue.append("s", "ordinary", vec![attachment("note.txt")], Some("slack"));
+        queue.append_feishu("s", "private", "other");
+        queue.append_feishu("s", "second", "owner");
+        queue.persist();
+        let queue = InterjectStore::load_from(&path);
+        let before = queue.snapshot("s");
+        assert_eq!(
+            queue.view_numbered_feishu("s", "owner"),
+            (2, "first\n\nsecond".into())
+        );
+        assert!(queue.withdraw_numbered_feishu("s", "owner").unwrap());
+        assert!(!queue.withdraw_numbered_feishu("s", "owner").unwrap());
+        let queue = InterjectStore::load_from(&path);
+        assert_eq!(queue.snapshot("s"), before[1..3]);
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = queue.poll_codex("s")
+        else {
+            panic!()
+        };
+        assert_eq!(receipt_channels, ["feishu", "slack"]);
+        assert_eq!(
+            delivery.read_receipts(receipt_channels).feishu_owners,
+            HashSet::from(["other".into()])
+        );
+        let queue = InterjectStore::load_from(&path);
+        assert!(queue.withdraw_numbered_feishu("s", "other").unwrap());
+        let queue = InterjectStore::load_from(&path);
+        assert_eq!(queue.snapshot("s"), before[1..2]);
+        assert!(
+            matches!(queue.poll("s"), PollOutcome::Message { receipt_channels, .. } if receipt_channels == ["slack"])
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_numbered_withdrawal_restores_order_and_channels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        std::fs::create_dir(&path).unwrap();
+        let queue = InterjectStore::at(path);
+        queue.append_feishu("s", "first", "owner");
+        queue.append("s", "ordinary", vec![], Some("slack"));
+        queue.append_feishu("s", "second", "owner");
+        let before = queue.snapshot("s");
+        assert!(queue.withdraw_numbered_feishu("s", "owner").is_err());
+        assert_eq!(queue.snapshot("s"), before);
+        assert!(
+            matches!(queue.poll_codex("s"), PollOutcome::Message { receipt_channels, .. } if receipt_channels == ["feishu", "slack"])
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn numbered_withdrawal_leaves_claimed_batches_and_answers_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = InterjectStore::at(path.clone());
+        queue.append_feishu("s", "first", "owner");
+        let PollOutcome::Message {
+            delivery,
+            receipt_channels,
+        } = queue.poll_codex("s")
+        else {
+            panic!()
+        };
+        assert!(!queue.withdraw_numbered_feishu("s", "owner").unwrap());
+        queue.append_feishu("s", "later", "owner");
+        assert_eq!(
+            queue.view_numbered_feishu("s", "owner"),
+            (1, "later".into())
+        );
+        assert!(queue.withdraw_numbered_feishu("s", "owner").unwrap());
+        assert_eq!(InterjectStore::load_from(&path).queued_text("s"), "first");
+        queue.requeue_front("s", delivery, receipt_channels);
+        let guard = Arc::new(());
+        let answer = queue.snapshot_for_answer("s", Arc::downgrade(&guard));
+        assert_eq!(queue.view_numbered_feishu("s", "owner").0, 0);
+        assert!(queue.withdraw_numbered_feishu("s", "owner").is_err());
+        assert_eq!(queue.snapshot("s"), answer);
+        drop(guard);
+        assert!(queue.withdraw_numbered_feishu("s", "owner").unwrap());
+        assert_eq!(InterjectStore::load_from(&path).pending_count("s"), 0);
     }
 
     #[cfg(target_os = "macos")]

@@ -66,6 +66,50 @@ fn target(state: &ServerState, seq: u64) -> Option<Value> {
         .or_else(|| retired.into_iter().find(|r| r["seq"] == seq))
 }
 
+// The registry already checked the native binding. Queue management needs
+// neither a server connection nor a turn. Limit it to this bot and sender.
+pub(super) fn retired_queue_reply(
+    state: &Arc<ServerState>,
+    row: &Value,
+    action: &MsgAction,
+    config: &AppConfig,
+    lang: Lang,
+) -> Option<String> {
+    if !status_binding_current(state, "feishu", config) {
+        return None;
+    }
+    let sid = row["sessionId"].as_str()?;
+    if !state.interject.recovery_available() {
+        return Some(match lang {
+            Lang::Zh => "无法读取待送达队列，请检查本机队列并重启 AskHuman。".into(),
+            Lang::En => {
+                "Cannot read pending messages. Check the local queue and restart AskHuman.".into()
+            }
+        });
+    }
+    let owner = feishu_queue_owner(config);
+    match action {
+        MsgAction::Inspect => Some(pending_text(
+            state.interject.view_numbered_feishu(sid, &owner),
+            lang,
+        )),
+        MsgAction::Withdraw => Some(
+            match state.interject.withdraw_numbered_feishu(sid, &owner) {
+                Ok(true) => {
+                    broadcast_agents_state(state);
+                    crate::i18n::tr(lang, "autoChannel.msgCleared").to_owned()
+                }
+                Ok(false) => crate::i18n::tr(lang, "autoChannel.msgNone").to_owned(),
+                Err(_) => match lang {
+                    Lang::Zh => "撤回失败，消息正在交付或无法保存待送达队列。".into(),
+                    Lang::En => "Withdrawal failed. Delivery is in progress or the queue could not be saved.".into(),
+                },
+            },
+        ),
+        MsgAction::Send(_) => None,
+    }
+}
+
 /// Only the status view changes. A registration revived in the ordinary list
 /// takes precedence over a stale match from the retired set.
 fn project(mut snapshot: Value, retired: Vec<Value>, available: &HashSet<String>) -> Value {

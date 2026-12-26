@@ -480,13 +480,19 @@ pub(super) fn find_agent_by_session<'a>(
         .find(|r| r.get("sessionId").and_then(|v| v.as_str()) == Some(session_id))
 }
 
+enum MsgAction {
+    Send(String),
+    Inspect,
+    Withdraw,
+}
+
 /// Resolve a stable session number and check the delivery channel when sending.
 /// Queue inspection and withdrawal can also address sessions without an active channel.
-pub(super) async fn resolve_msg_target(
+async fn resolve_msg_target(
     state: &Arc<ServerState>,
     channel_id: &str,
     sel: Option<u64>,
-    require_sendable: bool,
+    action: &MsgAction,
     config: &AppConfig,
     lang: Lang,
 ) -> Option<(AgentKind, String)> {
@@ -496,8 +502,26 @@ pub(super) async fn resolve_msg_target(
         let _ = reply_channel_text(channel_id, config, &text).await;
         return None;
     };
+    #[cfg(target_os = "macos")]
+    let (snapshot, retired) = if channel_id == "feishu" && !matches!(action, MsgAction::Send(_)) {
+        state.agents.feishu_snapshot()
+    } else {
+        (state.agents.snapshot(), Vec::new())
+    };
+    #[cfg(not(target_os = "macos"))]
     let snapshot = state.agents.snapshot();
     let Some(rec) = crate::autochannel::find_by_seq(&snapshot, id) else {
+        // An evicted number can still carry unread text. Never open a composer or
+        // run the general session-ID queue operations on a retained registration.
+        #[cfg(target_os = "macos")]
+        if let Some(row) = retired.iter().find(|row| row["seq"] == id) {
+            if let Some(text) = feishu_cli::retired_queue_reply(state, row, action, config, lang) {
+                if status_binding_current(state, channel_id, config) {
+                    let _ = reply_channel_text(channel_id, config, &text).await;
+                }
+            }
+            return None;
+        }
         let text = crate::i18n::tr(lang, "autoChannel.statusDetailNotFound")
             .replace("{id}", &id.to_string())
             .replace("{p}", prefix);
@@ -516,7 +540,7 @@ pub(super) async fn resolve_msg_target(
         .await;
         return None;
     }
-    if require_sendable {
+    if matches!(action, MsgAction::Send(_)) {
         let can = super::agent_control::can_send(state, rec);
         if !can.ok {
             let message = super::agent_control::message_refusal(
@@ -535,16 +559,16 @@ pub(super) async fn resolve_msg_target(
 
 /// `/msg <编号> [内容]`（spec agent-interject D2/D9）：有内容 → **追加**排队；工作中目标无内容 →
 /// 打开一次性输入卡；空闲目标无内容仍回显当前待送达全文。
-pub(super) async fn handle_msg_cmd(
+async fn handle_msg_cmd(
     state: &Arc<ServerState>,
     channel_id: &str,
     sel: Option<u64>,
-    content: Option<String>,
+    action: MsgAction,
     config: &AppConfig,
     lang: Lang,
     _event: &serde_json::Value,
 ) {
-    let request = if sel.is_some() && content.is_some() {
+    let request = if sel.is_some() {
         let Ok(request) = state.begin_feishu_request(channel_id) else {
             return;
         };
@@ -567,13 +591,16 @@ pub(super) async fn handle_msg_cmd(
     if request.is_none() || action_binding_current(state, channel_id, config) {
         activate_channel_on_action(state, channel_id, config, lang).await;
     }
-    match (sel, content) {
+    if request.is_some() && !status_binding_current(state, channel_id, config) {
+        return;
+    }
+    match (sel, action) {
         // An explicit target uses its currently available delivery channel.
-        (Some(_seq), Some(content)) => {
+        (Some(_seq), ref action @ MsgAction::Send(ref content)) => {
             #[cfg(target_os = "macos")]
             if channel_id == "feishu" {
                 let claims = crate::paths::state_dir().join("feishu-cli-messages");
-                match feishu_cli::dispatch(state, config, _event, _seq, &content, lang, &claims)
+                match feishu_cli::dispatch(state, config, _event, _seq, content, lang, &claims)
                     .await
                 {
                     feishu_cli::Handled::Idle(outcome) => {
@@ -590,19 +617,19 @@ pub(super) async fn handle_msg_cmd(
                 }
             }
             let Some((kind, sid)) =
-                resolve_msg_target(state, channel_id, sel, true, config, lang).await
+                resolve_msg_target(state, channel_id, sel, action, config, lang).await
             else {
                 return;
             };
             let (text, queued) =
-                deliver_explicit_msg(state, channel_id, (kind, &sid), &content, lang, config)
+                deliver_explicit_msg(state, channel_id, (kind, &sid), content, lang, config)
                     .unwrap_or_else(|message| (message, None));
             send_explicit_reply(queued, reply_channel_text(channel_id, config, &text)).await;
         }
         // Open a composer for a messageable session, or show its pending queue.
-        (Some(_), None) => {
+        (Some(_), action @ MsgAction::Inspect) => {
             let Some((kind, sid)) =
-                resolve_msg_target(state, channel_id, sel, false, config, lang).await
+                resolve_msg_target(state, channel_id, sel, &action, config, lang).await
             else {
                 return;
             };
@@ -623,12 +650,15 @@ pub(super) async fn handle_msg_cmd(
             }
         }
         // 无编号 + 内容 → 自动选择（关注恰 1 个且工作中直发；否则弹选择卡）。
-        (None, Some(content)) => {
+        (None, MsgAction::Send(content)) => {
             handle_msg_auto(state, channel_id, content, config, lang).await;
         }
         // 无编号无内容：唯一关注目标可发则直开输入卡，否则先选目标。
-        (None, None) => {
+        (None, MsgAction::Inspect) => {
             handle_msg_compose_auto(state, channel_id, config, lang).await;
+        }
+        (_, MsgAction::Withdraw) => {
+            handle_msg_clear_cmd(state, channel_id, sel, config, lang).await;
         }
     }
 }
@@ -1460,7 +1490,10 @@ fn msg_echo_text(
     scope: QueueScope,
     lang: Lang,
 ) -> String {
-    let (n, full) = state.interject.view(session_id, scope, false);
+    pending_text(state.interject.view(session_id, scope, false), lang)
+}
+
+fn pending_text((n, full): (usize, String), lang: Lang) -> String {
     if full.is_empty() {
         crate::i18n::tr(lang, "autoChannel.msgNone").to_string()
     } else {
@@ -1572,16 +1605,15 @@ pub(super) async fn handle_msg_auto(
 }
 
 /// `/msg-clear <编号>`（`/撤回`）：清空该 agent 的待送达插话 + 回执。
-pub(super) async fn handle_msg_clear_cmd(
+async fn handle_msg_clear_cmd(
     state: &Arc<ServerState>,
     channel_id: &str,
     sel: Option<u64>,
     config: &AppConfig,
     lang: Lang,
 ) {
-    // `/msg-clear` 撤回插话＝在该渠道操作 → 设为活跃槽（用户决策）。
-    activate_channel_on_action(state, channel_id, config, lang).await;
-    let Some((kind, sid)) = resolve_msg_target(state, channel_id, sel, false, config, lang).await
+    let Some((kind, sid)) =
+        resolve_msg_target(state, channel_id, sel, &MsgAction::Withdraw, config, lang).await
     else {
         return;
     };
@@ -2734,10 +2766,20 @@ pub(super) async fn handle_inbound(
         }
         // /msg、/msg-clear：插话（spec agent-interject D9；与 /status 同门控，始终响应）。
         Parsed::Command(Command::Msg(sel, content)) => {
-            handle_msg_cmd(state, channel_id, sel, content, &config, lang, event).await;
+            let action = content.map_or(MsgAction::Inspect, MsgAction::Send);
+            handle_msg_cmd(state, channel_id, sel, action, &config, lang, event).await;
         }
         Parsed::Command(Command::MsgClear(sel)) => {
-            handle_msg_clear_cmd(state, channel_id, sel, &config, lang).await;
+            handle_msg_cmd(
+                state,
+                channel_id,
+                sel,
+                MsgAction::Withdraw,
+                &config,
+                lang,
+                event,
+            )
+            .await;
         }
         // /diff · /stage · /transcript（spec im-diff-stage-transcript）。
         Parsed::Command(Command::Diff(sel)) => {
@@ -3990,6 +4032,63 @@ mod status_page_tests {
             "sender": {"sender_id": {"open_id": "test-owner"}},
             "message": {"chat_type": "p2p", "message_type": "text", "content": r#"{"text":"/status"}"#}
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn retained_feishu_number_can_inspect_and_withdraw_before_the_next_submission() {
+        use crate::agents::LifecycleEvent;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let sid = "retired";
+        state.agents.apply_event(
+            AgentKind::Codex,
+            LifecycleEvent::TurnEnd,
+            sid,
+            None,
+            None,
+            now_secs() - 7200,
+        );
+        let mut messages = Vec::new();
+        with_fake_feishu(&state, &mut messages, None, async {
+            let owner = feishu_queue_owner(&state.config_snapshot());
+            state.interject.append_feishu(sid, "withdraw this", &owner);
+            assert!(state.agents.ttl_sweep());
+            for i in 0..20 {
+                state.agents.apply_event(
+                    AgentKind::Claude,
+                    LifecycleEvent::SessionEnd,
+                    &format!("later-{i}"),
+                    None,
+                    None,
+                    0,
+                );
+            }
+            assert!(!state.agents.prune_interjections(&state.interject));
+            assert!(crate::autochannel::find_by_seq(&state.agents.snapshot(), 1).is_none());
+            let event = status_event();
+            let mut other = event.clone();
+            other["sender"]["sender_id"]["open_id"] = json!("former-owner");
+            handle_inbound(&state, "feishu", Some("/msg-clear 1"), &other).await;
+            for cmd in ["/msg 1", "/msg-clear 1", "/msg 1"] {
+                handle_inbound(&state, "feishu", Some(cmd), &event).await;
+            }
+            assert!(state
+                .interject
+                .take_idle_feishu(sid, &owner)
+                .unwrap()
+                .is_none());
+            assert!(crate::autochannel::find_by_seq(&state.agents.snapshot(), 1).is_none());
+        })
+        .await;
+        assert_eq!(messages.len(), 3);
+        assert!(messages[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("withdraw this"));
+        for (n, key) in [(1, "autoChannel.msgCleared"), (2, "autoChannel.msgNone")] {
+            assert_eq!(messages[n].1["text"], crate::i18n::tr(Lang::current(), key));
+        }
     }
 
     #[cfg(target_os = "macos")]
