@@ -2655,8 +2655,9 @@ impl AgentRegistry {
         Some(check)
     }
 
-    /// A later check can block submission before it finishes. A late reply
-    /// from a prior generation cannot be used even when the two states agree.
+    /// New work invalidates every check for the prior work report. Within one
+    /// report, an older reply can agree with the latest state without replacing it.
+    /// A newer check can block submission while it is still reading history.
     #[cfg(target_os = "macos")]
     pub(crate) fn record_codex_check(
         &self,

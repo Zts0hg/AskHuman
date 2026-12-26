@@ -244,13 +244,9 @@ fn authorized(event: &Value, config: &AppConfig) -> bool {
 fn check_transition(observed: Option<ThreadState>, now_working: bool) -> Result<(), SubmitOutcome> {
     match observed {
         Some(ThreadState::Idle) => Ok(()),
-        Some(ThreadState::Mismatched | ThreadState::Unloaded) => Err(SubmitOutcome::Unloaded),
-        Some(ThreadState::Ambiguous) => Err(SubmitOutcome::Ambiguous),
-        Some(ThreadState::Unverified | ThreadState::HistoryUnavailable) => {
-            Err(SubmitOutcome::Unavailable)
-        }
-        _ if now_working => Err(SubmitOutcome::Working),
-        _ => Err(SubmitOutcome::Rejected),
+        Some(ThreadState::Working) | None if now_working => Err(SubmitOutcome::Working),
+        Some(state) => Err(work_refusal_reason(state)),
+        None => Err(SubmitOutcome::Rejected),
     }
 }
 
@@ -571,14 +567,17 @@ async fn send_receipt(config: &AppConfig, stage: IdleReceipt, lang: Lang) {
     ));
 }
 
-pub(super) fn work_refusal(state: ThreadState, lang: Lang) -> String {
-    let reason = match state {
+fn work_refusal_reason(state: ThreadState) -> SubmitOutcome {
+    match state {
         ThreadState::Mismatched | ThreadState::Unloaded => SubmitOutcome::Unloaded,
         ThreadState::Unverified | ThreadState::HistoryUnavailable => SubmitOutcome::Unavailable,
         ThreadState::Ambiguous => SubmitOutcome::Ambiguous,
-        _ => SubmitOutcome::Rejected,
-    };
-    receipt(reason, lang)
+        ThreadState::Idle | ThreadState::Working => SubmitOutcome::Rejected,
+    }
+}
+
+pub(super) fn work_refusal(state: ThreadState, lang: Lang) -> String {
+    receipt(work_refusal_reason(state), lang)
 }
 
 fn receipt(outcome: SubmitOutcome, lang: Lang) -> String {

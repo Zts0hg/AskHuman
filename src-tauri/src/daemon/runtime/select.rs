@@ -8,6 +8,8 @@ use super::*;
 pub(super) fn register_picker(state: &Arc<ServerState>, entry: PickerEntry) {
     let now = now_secs();
     let is_msg_compose = entry.kind == PickerKind::MsgCompose;
+    let feishu_status =
+        cfg!(target_os = "macos") && entry.channel == "feishu" && entry.kind == PickerKind::Status;
     let mut pickers = state.select.pickers.lock().unwrap();
     // TTL 兜底清理（全渠道）。
     // MsgCompose 有独立的可见过期收尾，不能在这里静默丢弃。
@@ -48,6 +50,18 @@ pub(super) fn register_picker(state: &Arc<ServerState>, entry: PickerEntry) {
     drop(pickers);
     if is_msg_compose {
         persist_msg_compose_recovery(state);
+    }
+    // The background refresh may still be waiting for another channel to connect.
+    // Publish each page on the current listener without waiting for that refresh.
+    if !feishu_status || handoff_suspending(state) {
+        return;
+    }
+    let Some(router) = state.fs_router.current() else {
+        return;
+    };
+    let config = state.config_snapshot();
+    if crate::app::is_feishu_active(&config) {
+        install_select_route(state, &config, "feishu", WatchChannelRouter::Feishu(router));
     }
 }
 
@@ -817,6 +831,15 @@ pub(super) async fn ensure_select_route_for(
         }
         _ => return,
     };
+    install_select_route(state, config, channel_id, router);
+}
+
+fn install_select_route(
+    state: &Arc<ServerState>,
+    config: &AppConfig,
+    channel_id: &str,
+    router: WatchChannelRouter,
+) {
     // No await from here through set_active and publication of its owner. A late
     // connect must neither overwrite a newer route nor resurrect removed cards.
     let mut routes = state.select.routes.lock().unwrap();
@@ -1152,6 +1175,57 @@ async fn feishu_status_page_refresh_preserves_queued_and_in_flight_callbacks() {
     ensure_select_routes(&state).await;
     captured.closed().await;
     assert!(router.test_card_sink("F2").is_none());
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn feishu_status_pages_bind_while_another_channel_is_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let (_socket, router) = feishu_select_fixture(&state).await;
+    let gate = state.fs_router.begin_connect().await;
+    assert!(matches!(
+        gate.install(&router, || false),
+        conn_slot::Installed::Shared { .. }
+    ));
+    drop(gate);
+
+    // Keep the shared refresh pending without letting DingTalk connect to the network.
+    let _blocked = state.dd_router.begin_connect().await;
+    {
+        let dd = &mut state.config.lock().unwrap().channels.dingding;
+        dd.enabled = true;
+        dd.client_id = "app".into();
+        dd.client_secret = "test".into();
+        dd.user_id = "owner".into();
+    }
+    let mut other = feishu_status_page("D1");
+    other.channel = "dingding".into();
+    register_picker(&state, other);
+    register_picker(&state, feishu_status_page("F1"));
+    let first = router.test_card_sink("F1").unwrap();
+    let mut refresh = std::pin::pin!(ensure_select_routes(&state));
+    assert!(futures_util::poll!(refresh.as_mut()).is_pending());
+    register_picker(&state, feishu_status_page("F2"));
+    assert!(first.same_channel(&router.test_card_sink("F2").unwrap()));
+    assert!(futures_util::poll!(refresh.as_mut()).is_pending());
+
+    remove_picker(&state, "feishu", "F1");
+    register_picker(&state, feishu_status_page("F3"));
+    assert!(router.test_card_sink("F1").is_none());
+    assert!(first.same_channel(&router.test_card_sink("F3").unwrap()));
+    assert!(router.test_card_sink("D1").is_none());
+
+    // Even a late refresh that captured the previous listener must skip the new page.
+    state.fs_router.invalidate();
+    register_picker(&state, feishu_status_page("F4"));
+    install_select_route(
+        &state,
+        &state.config_snapshot(),
+        "feishu",
+        WatchChannelRouter::Feishu(router.clone()),
+    );
+    assert!(router.test_card_sink("F4").is_none());
 }
 
 /// 处理飞书单选卡 / 确认卡点击。
