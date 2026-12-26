@@ -1189,7 +1189,7 @@ impl InterjectStore {
         });
         Self::try_deliver(e);
         if e.entries.is_empty() {
-            // 恰有 hook 在等 → 立即送达：不登记回执（即时送达已由「已送达」覆盖，Q1）。
+            // The waiting hook already reported immediate delivery. Skip a second receipt.
             e.receipt_channels.clear();
         } else if let Some(ch) = receipt_channel {
             let ch = ch.trim();
@@ -1204,8 +1204,8 @@ impl InterjectStore {
         n
     }
 
-    /// 撤回：清空该 session 的待送达条目（不动 composer/waiter）。返回是否原有内容（供调用方
-    /// 决定 persist + 广播）。
+    /// Withdraw pending input without disturbing the composer or waiting hooks.
+    /// Return whether the caller needs to save and broadcast a change.
     #[cfg(test)]
     pub fn clear(&self, session_id: &str) -> bool {
         self.clear_for(session_id, QueueScope::Ordinary)
