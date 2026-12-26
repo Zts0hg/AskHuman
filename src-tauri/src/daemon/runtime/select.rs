@@ -1236,7 +1236,8 @@ pub(super) async fn handle_select_card_action(
     data: &serde_json::Value,
     ack: crate::feishu::router::CardAck,
 ) {
-    if channel_id == "feishu" && !feishu_callback_authorized(data, &state.config_snapshot()) {
+    let config = state.config_snapshot();
+    if channel_id == "feishu" && !feishu_callback_authorized(data, &config) {
         let _ = ack.send(None);
         return;
     }
@@ -1277,7 +1278,6 @@ pub(super) async fn handle_select_card_action(
         return;
     };
     let lang = Lang::current();
-    let config = state.config_snapshot();
     if session_id == crate::select::MORE_OPTION_ID
         && matches!(picker.kind, PickerKind::Todo | PickerKind::TodoRm)
     {
@@ -1320,10 +1320,25 @@ pub(super) async fn handle_select_card_action(
             let state = state.clone();
             let channel = channel_id.to_owned();
             finish_status_action(request, async move {
-                let snapshot = status_snapshot(&state, &channel).await;
+                let Some(snapshot) = checked_status_snapshot(
+                    &state,
+                    &channel,
+                    &config,
+                    status_snapshot(&state, &channel),
+                )
+                .await
+                else {
+                    return;
+                };
                 let text = status_detail_by_option(&snapshot, &session_id, &channel, lang);
-                let _ = reply_channel_text(&channel, &config, &text).await;
-                activate_channel_on_action(&state, &channel, &config, lang).await;
+                deliver_status_detail(
+                    &state,
+                    &channel,
+                    &config,
+                    reply_channel_text(&channel, &config, &text),
+                    activate_channel_on_action(&state, &channel, &config, lang),
+                )
+                .await;
             })
             .await;
         }
@@ -1405,6 +1420,23 @@ pub(super) async fn handle_select_card_action(
     }
 }
 
+// The recipient may change while rendering the detail or while the reply is in flight.
+async fn deliver_status_detail(
+    state: &ServerState,
+    channel: &str,
+    config: &AppConfig,
+    reply: impl std::future::Future<Output = Result<(), String>>,
+    activate: impl std::future::Future<Output = ()>,
+) {
+    if !status_binding_current(state, channel, config) {
+        return;
+    }
+    let _ = reply.await;
+    if action_binding_current(state, channel, config) {
+        activate.await;
+    }
+}
+
 // A CLI lookup can outlast another card's ACK window on the same Feishu route.
 // Only macOS Feishu has a request guard to keep the detached reply alive.
 async fn finish_status_action(
@@ -1449,6 +1481,83 @@ async fn only_macos_feishu_frees_the_card_route_while_status_is_loading() {
         route.await.unwrap();
         finished.await.unwrap();
         assert_eq!(state.active.load(Ordering::SeqCst), before);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn feishu_click_config() -> AppConfig {
+    let mut config = AppConfig::default();
+    config.channels.auto_activation = true;
+    let bot = &mut config.channels.feishu;
+    bot.enabled = true;
+    bot.app_id = "app".into();
+    bot.app_secret = "test".into();
+    bot.open_id = "owner".into();
+    config
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn feishu_status_click_acks_every_actor_and_guards_only_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    state.select.pickers.lock().unwrap().clear();
+    *state.config.lock().unwrap() = feishu_click_config();
+    let mut page = feishu_status_page("F1");
+    page.options = vec!["7".into()];
+    register_picker(&state, page);
+    let before = state.active.load(Ordering::SeqCst);
+    for (actor, held) in [("other", 0), ("owner", 1)] {
+        let data = serde_json::json!({
+            "operator": {"open_id": actor},
+            "context": {"open_message_id": "F1"},
+            "action": {"value": {"select": 0}}
+        });
+        let (ack, mut response) = crate::feishu::router::CardAck::for_test();
+        let mut click = std::pin::pin!(handle_select_card_action(&state, "feishu", &data, ack));
+        assert!(futures_util::poll!(click.as_mut()).is_ready());
+        assert_eq!(response.try_recv().unwrap(), None);
+        assert_eq!(state.active.load(Ordering::SeqCst), before + held);
+    }
+    // Revoke the binding before the single-thread runtime can start discovery.
+    state.config.lock().unwrap().channels.feishu.enabled = false;
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[tokio::test]
+async fn feishu_status_detail_rechecks_before_reply_and_activation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = test_state(dir.path());
+    let config = feishu_click_config();
+    for change in ["rebound", "disabled", "auto_off", "unchanged"] {
+        *state.config.lock().unwrap() = config.clone();
+        if change == "rebound" {
+            state.config.lock().unwrap().channels.feishu.open_id = "other".into();
+        }
+        let (resume, gate) = tokio::sync::oneshot::channel();
+        let activated = std::cell::Cell::new(false);
+        let mut delivery = std::pin::pin!(deliver_status_detail(
+            &state,
+            "feishu",
+            &config,
+            async {
+                gate.await.unwrap();
+                Ok(())
+            },
+            async { activated.set(true) },
+        ));
+        let waiting = futures_util::poll!(delivery.as_mut()).is_pending();
+        assert_eq!(waiting, change != "rebound");
+        if waiting {
+            if change == "disabled" {
+                state.config.lock().unwrap().channels.feishu.enabled = false;
+            } else if change == "auto_off" {
+                state.config.lock().unwrap().channels.auto_activation = false;
+            }
+            resume.send(()).unwrap();
+            delivery.await;
+        }
+        assert_eq!(activated.get(), change == "unchanged");
     }
 }
 

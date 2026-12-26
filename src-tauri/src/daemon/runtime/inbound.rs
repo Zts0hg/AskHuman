@@ -38,19 +38,67 @@ fn status_pages(
         .collect()
 }
 
-// Replacing a listener can also change the recipient or the credentials of a queued query.
-fn status_list_binding_current(state: &ServerState, channel_id: &str, config: &AppConfig) -> bool {
-    if !cfg!(target_os = "macos") || channel_id != "feishu" {
-        return true;
-    }
+// A queued query or message can outlive its original listener and credentials.
+fn same_feishu_binding(config: &AppConfig, live: &AppConfig) -> bool {
     let bot = &config.channels.feishu;
-    let current = &state.config.lock().unwrap().channels.feishu;
+    let current = &live.channels.feishu;
     bot.enabled
         && current.enabled
+        && !bot.app_id.trim().is_empty()
+        && !bot.app_secret.trim().is_empty()
+        && !bot.open_id.trim().is_empty()
         && bot.app_id == current.app_id
         && bot.app_secret == current.app_secret
         && bot.base_url == current.base_url
         && bot.open_id == current.open_id
+}
+
+pub(super) fn status_binding_current(
+    state: &ServerState,
+    channel_id: &str,
+    config: &AppConfig,
+) -> bool {
+    !cfg!(target_os = "macos")
+        || channel_id != "feishu"
+        || same_feishu_binding(config, &state.config.lock().unwrap())
+}
+
+pub(super) fn action_binding_current(
+    state: &ServerState,
+    channel_id: &str,
+    config: &AppConfig,
+) -> bool {
+    if !cfg!(target_os = "macos") || channel_id != "feishu" {
+        return true;
+    }
+    let live = state.config.lock().unwrap();
+    config.channels.auto_activation
+        && live.channels.auto_activation
+        && same_feishu_binding(config, &live)
+}
+
+// Do not start discovery on behalf of a former recipient or use a result obtained
+// after that recipient lost access. The final send checks again after rendering.
+pub(super) async fn checked_status_snapshot(
+    state: &ServerState,
+    channel: &str,
+    config: &AppConfig,
+    load: impl std::future::Future<Output = serde_json::Value>,
+) -> Option<serde_json::Value> {
+    if !status_binding_current(state, channel, config) {
+        return None;
+    }
+    let snapshot = load.await;
+    status_binding_current(state, channel, config).then_some(snapshot)
+}
+
+#[cfg(target_os = "macos")]
+fn feishu_command_current(
+    state: &ServerState,
+    config: &AppConfig,
+    event: &serde_json::Value,
+) -> bool {
+    feishu_cli::authorized(event, config) && status_binding_current(state, "feishu", config)
 }
 
 async fn send_status_list(
@@ -67,7 +115,7 @@ async fn send_status_list(
     let status_group = (cfg!(target_os = "macos") && channel_id == "feishu")
         .then(|| uuid::Uuid::new_v4().to_string());
     for (title, options) in pages {
-        if !status_list_binding_current(state, channel_id, config) {
+        if !status_binding_current(state, channel_id, config) {
             return;
         }
         // Each picker owns its button indices. Keep only the stable snapshot numbers for fallback.
@@ -98,7 +146,7 @@ async fn send_status_list(
         } else {
             crate::autochannel::status_text(snapshot, lang)
         };
-        if !status_list_binding_current(state, channel_id, config) {
+        if !status_binding_current(state, channel_id, config) {
             return;
         }
         let _ = reply_channel_text(channel_id, config, &text).await;
@@ -511,8 +559,14 @@ pub(super) async fn handle_msg_cmd(
     } else {
         None
     };
+    #[cfg(target_os = "macos")]
+    if request.is_some() && !feishu_command_current(state, config, _event) {
+        return;
+    }
     // `/msg` 插话＝在该渠道主动参与 → 设为活跃槽（用户决策）。
-    activate_channel_on_action(state, channel_id, config, lang).await;
+    if request.is_none() || action_binding_current(state, channel_id, config) {
+        activate_channel_on_action(state, channel_id, config, lang).await;
+    }
     match (sel, content) {
         // An explicit target uses its currently available delivery channel.
         (Some(_seq), Some(content)) => {
@@ -2538,25 +2592,30 @@ pub(super) async fn handle_inbound(
             // Queue before activation or discovery can yield. Keep the guard through the
             // last page (including text fallback), so an older list cannot evict a newer one.
             let _order = if request.is_some() && sel.is_none() {
-                let order = state.inbound_listeners.feishu_status_list.lock().await;
-                let owner = config.channels.feishu.open_id.trim();
-                if owner.is_empty()
-                    || crate::channels::feishu::event_open_id(event) != owner
-                    || !status_list_binding_current(state, channel_id, &config)
-                {
-                    return;
-                }
-                Some(order)
+                Some(state.inbound_listeners.feishu_status_list.lock().await)
             } else {
                 None
             };
+            #[cfg(target_os = "macos")]
+            if request.is_some() && !feishu_command_current(state, &config, event) {
+                return;
+            }
             // 状态查询是独立功能：始终响应。仅当开关开、且本次因 /status 切了活跃槽时附激活回执。
-            let (switched, n) = if auto {
+            let (switched, n) = if auto && action_binding_current(state, channel_id, &config) {
                 set_active_channel(state, channel_id).await
             } else {
                 (false, 0)
             };
-            let snapshot = status_snapshot(state, channel_id).await;
+            let Some(snapshot) = checked_status_snapshot(
+                state,
+                channel_id,
+                &config,
+                status_snapshot(state, channel_id),
+            )
+            .await
+            else {
+                return;
+            };
             match sel {
                 // /status <编号>：单个 agent 的当前活动详情（直达，不弹卡）。
                 Some(id) => {
@@ -2568,12 +2627,14 @@ pub(super) async fn handle_inbound(
                     body.push_str(&crate::autochannel::status_detail_text(
                         &snapshot, id, prefix, lang,
                     ));
-                    let _ = reply_channel_text(channel_id, &config, &body).await;
+                    if status_binding_current(state, channel_id, &config) {
+                        let _ = reply_channel_text(channel_id, &config, &body).await;
+                    }
                 }
                 // /status（无参）：切槽回执（若有）作独立文本，随后推「选择要查看的 Agent」单选卡；
                 // 无 agent / 非飞书 → 回既有工作中/空闲文本列表兜底。
                 None => {
-                    if switched && status_list_binding_current(state, channel_id, &config) {
+                    if switched && status_binding_current(state, channel_id, &config) {
                         let _ = reply_channel_text(
                             channel_id,
                             &config,
@@ -3929,6 +3990,86 @@ mod status_page_tests {
             "sender": {"sender_id": {"open_id": "test-owner"}},
             "message": {"chat_type": "p2p", "message_type": "text", "content": r#"{"text":"/status"}"#}
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn status_discovery_requires_the_original_feishu_binding_before_and_after_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        let mut config = state.config_snapshot();
+        let bot = &mut config.channels.feishu;
+        bot.enabled = true;
+        bot.app_id = "app".into();
+        bot.app_secret = "test".into();
+        bot.open_id = "test-owner".into();
+        for change in ["none", "owner", "app", "secret", "endpoint", "disabled"] {
+            *state.config.lock().unwrap() = config.clone();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            let mut lookup =
+                std::pin::pin!(checked_status_snapshot(&state, "feishu", &config, async {
+                    wait.await.unwrap();
+                    snapshot(1)
+                }));
+            assert!(futures_util::poll!(lookup.as_mut()).is_pending());
+            {
+                let bot = &mut state.config.lock().unwrap().channels.feishu;
+                match change {
+                    "none" => {}
+                    "owner" => bot.open_id = "another".into(),
+                    "app" => bot.app_id = "other-app".into(),
+                    "secret" => bot.app_secret = "replacement".into(),
+                    "endpoint" => bot.base_url = "https://example.invalid".into(),
+                    "disabled" => bot.enabled = false,
+                    _ => unreachable!(),
+                }
+            }
+            resume.send(()).unwrap();
+            assert_eq!(lookup.await.is_some(), change == "none", "{change}");
+            if change != "none" {
+                assert!(checked_status_snapshot(&state, "feishu", &config, async {
+                    panic!("a stale command must not begin discovery")
+                })
+                .await
+                .is_none());
+            }
+            assert!(status_binding_current(&state, "telegram", &config));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn stale_feishu_commands_stop_before_activation_or_dispatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path());
+        state.active.store(0, Ordering::SeqCst);
+        let mut messages = Vec::new();
+        with_fake_feishu(&state, &mut messages, None, async {
+            let mut event = status_event();
+            event["sender"]["sender_id"]["open_id"] = json!("former-owner");
+            handle_inbound(&state, "feishu", Some("/status 7"), &event).await;
+            let event = status_event();
+            let config = state.config_snapshot();
+            assert!(feishu_command_current(&state, &config, &event));
+            let busy = state.inbound_listeners.feishu_numbered.lock().await;
+            // No message ID. Reaching dispatch would require a refusal reply, never a disk claim.
+            let mut command = std::pin::pin!(handle_inbound(
+                &state,
+                "feishu",
+                Some("/msg 7 hello"),
+                &event
+            ));
+            assert!(!receipt_ready(command.as_mut()));
+            assert_eq!(state.active.load(Ordering::SeqCst), 1);
+            state.config.lock().unwrap().channels.feishu.app_secret = "replacement".into();
+            assert!(!feishu_command_current(&state, &config, &event));
+            drop(busy);
+            command.await;
+            assert_eq!(state.active.load(Ordering::SeqCst), 0);
+            assert!(state.inbound_listeners.feishu_numbered.try_lock().is_ok());
+        })
+        .await;
+        assert!(messages.is_empty());
     }
 
     #[cfg(target_os = "macos")]
